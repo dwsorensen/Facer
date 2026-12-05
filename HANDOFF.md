@@ -1,0 +1,175 @@
+# Handoff: HeadScan prototype
+
+Written Dec 5 2026 in a Linux cloud session (no Mac, no phone). This is the state of the work
+and what to do next, for Daniel and for Claude Code on the Mac.
+
+## Summary
+
+* **The reconstruction pipeline works on synthetic data.** A simulated TrueDepth scan of a known
+  head (two loops, 380 noisy frames with holes and dark-hair dropouts) comes back as a closed,
+  printable mesh with **0.11 mm RMS error on observed skin** and pose drift **under 2 mm**, with
+  no loop closure and no motion sensor help. Runtime is about 0.2 s per frame on 4 CPU cores (numba).
+* **The real limit will be calibration, not fusion.** A 0.5% depth scale error, which the
+  pipeline cannot see, raises the skin error tenfold to 1.1 mm. The first job with real data is
+  measuring that.
+* **The iPhone app is a scaffold that has never been compiled.** It records unfiltered
+  640×480 depth, colour and motion data in the format the pipeline reads, with spoken and haptic
+  guidance because the screen faces the person being scanned.
+
+## Decisions (and why)
+
+| Decision | Why |
+|---|---|
+| Front TrueDepth, not rear LiDAR | TrueDepth projects a dense dot pattern and gives 640×480 depth at 20 to 50 cm. The rear LiDAR's depth map is 256×192 and heavily smoothed: fine for rooms, too coarse for noses and ears. Cost: the screen faces the subject, so the operator scans blind (hence audio/haptic cues). |
+| Depth filtering off | Apple's filter fills holes by interpolation and smooths over time, which smears edges when the camera moves and hides which pixels had no data. Fusion averages ~100 observations per surface point anyway. |
+| Save raw frames, reconstruct offline (for now) | Lets us iterate on the algorithm in Python with real data before committing to a Metal implementation. |
+| uint16 depth in 0.1 mm steps | Simple to write from Swift, finer than float16 (0.24 mm steps at 25 to 50 cm). |
+| Buffers in native sensor orientation | Nothing gets rotated, so nothing gets rotated wrong. The portrait grip is just a 90° camera roll in the poses. |
+| KinectFusion-style pipeline | Frame-to-model tracking (each frame aligned to a ray-cast of everything fused so far) limits drift without a separate loop-closure stage; every heavy step is a per-voxel or per-pixel kernel that ports directly to Metal. |
+| Closed mesh by "unseen = solid" | Voxels the camera proved empty stay empty, observed surfaces stay as measured, everything never seen counts as solid. Holes (hair dropouts, under the chin) close with the tightest shape consistent with what was seen, and the result is always watertight. A flat cut 25 cm below the crown makes the base. |
+
+## How the pipeline works
+
+Per frame (`python/headscan/pipeline.py`):
+
+1. **Clean** the depth: keep 15 to 80 cm, drop pixels next to depth jumps (mixed foreground/
+   background pixels at silhouettes are the main source of fins and skirts). Returns beyond 80 cm
+   are kept as "free space" so the background still carves empty space.
+2. **Pyramid** for tracking: edge-preserving smoothing, then 320×240, 160×120, 80×60 vertex and
+   normal maps.
+3. **Predict** the pose with constant velocity (optionally the gyro's rotation).
+4. **Track**: ray-cast the fused volume from the previous pose at each pyramid level, pair each
+   new pixel with the model pixel it projects onto, minimise point-to-plane distance
+   (4, 5, 8 Gauss-Newton iterations coarse to fine, Huber-weighted, rotations about the head
+   centre).
+5. **Fuse** the frame into a 256³ volume of 1.5 mm voxels (38.4 cm cube) storing a truncated
+   signed distance (±6 mm) and a weight.
+
+Then `mesh.py` builds the closed field, runs marching cubes, keeps the piece with the most
+observed surface, smooths only the hole-filled parts, and exports STL in millimetres with z up
+and the base on z = 0.
+
+## Synthetic benchmark
+
+`python3 scripts/demo.py --all`. Ground truth is a procedural head (signed distance field with
+nose, eye sockets, lips, ears with a concave bowl, chin over the neck, and a hair region).
+The simulated sensor (`synth/sensor.py`, **assumed numbers, not measured**): depth noise
+σ = 6×10⁻³ m⁻¹ · z² (≈1 mm at 40 cm), worse at grazing angles, 80% spatially correlated; 1 px
+lateral blur; no data within 2 px of silhouettes, at grazing angles and in 1.5% random specks;
+hair loses 55% of pixels in blotches with 2.5× noise. The phone is held in portrait and wobbles
+±2 cm in radius, ±1.5 cm in aim and ±5° in roll. Errors are distances from 100k–200k surface
+samples to the true surface, excluding the flat base.
+
+| variant | what changes | drift max (mm / deg) | skin RMS (mm) | skin 95th pct (mm) | hair RMS (mm) | hole-filled area | hole-fill RMS (mm) | watertight | s/frame |
+|---|---|---|---|---|---|---|---|---|---|
+| baseline | assumed TrueDepth noise, 2 deg per frame, two loops, geometry-only tracking | 1.67 / 0.26 | 0.11 | 0.20 | 0.16 | 2.9% | 2.27 | yes | 0.228 |
+| noisy | twice the depth noise, blurrier, 5% random dropouts | 4.97 / 0.87 | 0.25 | 0.47 | 0.73 | 2.8% | 2.31 | yes | 0.227 |
+| fast | 5 deg between frames (moving 2.5x faster, or dropping frames) | 2.17 / 0.33 | 0.12 | 0.24 | 0.25 | 3.2% | 2.25 | yes | 0.222 |
+| dark_hair | almost no returns from hair | 2.68 / 0.53 | 0.10 | 0.18 | 0.47 | 35.6% | 0.78 | yes | 0.213 |
+| scale_error | sensor reads depth 0.5% long (calibration error) | 4.43 / 0.27 | 1.09 | 2.18 | 1.37 | 2.9% | 2.65 | yes | 0.237 |
+| imu | baseline plus the gyro as a rotation prior | 1.56 / 0.24 | 0.11 | 0.19 | 0.16 | 2.8% | 2.34 | yes | 0.229 |
+
+What the variants show:
+
+* **Fusion beats the sensor by ~10×.** Single-frame noise is ~1 mm; fused skin error is ~0.1 mm,
+  because each surface point is seen ~100 times. On real data this floor will be set by
+  systematic errors instead (calibration, lens model, skin translucency at 940 nm, the person
+  moving).
+* **Depth calibration dominates.** 0.5% scale error → 1.1 mm RMS: the head is measured inconsistently
+  from different directions, so the fused surface is rough and ~0.5% too big. Fix with a
+  calibration scan (next steps).
+* **The back of the head is where tracking is weakest.** A near-ellipsoid with no features leaves
+  rotation about the head's own axis almost unconstrained (fig2, right panel: the ratio of the
+  weakest to the strongest constraint drops ~5× around frames 90 and 290). Pose error peaks
+  there (5 mm in the noisy case) and recovers when the face comes back into view, because each
+  frame is aligned to the whole fused model. On real data, with hair, this is the most likely
+  failure point.
+* **The gyro prior changes nothing on synthetic data** because the geometry already pins the
+  pose. It is implemented (`--use-imu`) for real scans where it may matter at the back of the head.
+* **Dark hair is survivable.** With 97% hair dropout, 36% of the surface is hole-filled, and
+  the fill is still within 0.8 mm RMS of the true scalp, because rays passing close to the head
+  prove where it isn't. Real voluminous hair is a different problem (see risks).
+* **Concavities stay filled.** The 2.3 mm RMS hole-fill error in every variant comes from
+  places no ray reaches: inside the ear bowl, the mouth slit, under the chin.
+
+Figures for each variant are in `python/out/<variant>/`: depth frames, tracking, renders
+(truth vs reconstruction), error map on the surface, error histograms with cross-sections.
+
+## Status of the iOS app
+
+All in `ios/HeadScan/`, **never compiled**. What it should do:
+
+* `AVCaptureSession` on the front TrueDepth camera, preset 640×480, highest-resolution depth
+  format, filtering off, depth + colour through `AVCaptureDataOutputSynchronizer`.
+* Every 2nd frame (15 per second) saved as `depth/NNNNNN.u16` + `color/NNNNNN.jpg`, with
+  `session.json` holding intrinsics scaled to the depth buffer, Apple's distortion lookup tables,
+  and per-frame gravity, attitude and rotation rate from CoreMotion at 100 Hz.
+* Two modes: **walk around** (progress from the phone's heading) and **swivel chair** (phone on a
+  tripod, timed progress, 24 s per turn).
+* Cues: "Closer"/"Back" outside 25 to 45 cm; a buzz when the head is lost; a haptic tick every
+  10° (or every second); "Slower" above 35°/s; spoken quarter marks; instructions for the second,
+  higher loop; "All done".
+* Files reach the Mac through Finder file sharing (`UIFileSharingEnabled`).
+
+What could move on-device later, in this order: depth cleaning and pyramids (Metal, trivial);
+volume integration (Metal, one thread per voxel column; 256³ × 2 floats = 134 MB, or 67 MB in
+half precision); ray casting (one thread per pixel); ICP pairing and the 6×6 sum (Metal reduction,
+solve on the CPU); marching cubes (Metal or CPU, ~2 s). Running fusion live would allow a shaded
+preview of the scan so far and coverage feedback ("missed the left ear") instead of timed cues.
+At about 0.2 s per frame on 4 CPU cores, a phone GPU should manage 15 frames per second.
+
+## Known risks
+
+1. **Depth scale and lens calibration.** Dominates accuracy (see the benchmark). Apple's
+   intrinsics and distortion tables are factory values; the depth scale has never been checked.
+2. **The person moves.** Blinks, expressions, swallowing, breathing, and in swivel mode the
+   neck turning relative to the shoulders. Frame-to-model tracking will either reject or smear
+   these. Keep scans short (2 loops, ~40 s) and ask for a neutral, closed-mouth expression.
+3. **Hair.** Dark hair returns little at 940 nm, and voluminous hair is not the head shape
+   anyone wants printed. A swim cap or light dry shampoo is the practical fix.
+4. **Weak tracking at the back of the head** (benchmark above). Mitigations in next steps.
+5. **Operator ergonomics.** Holding constant distance while walking a circle with the screen
+   facing away is hard. The swivel mode on a tripod is probably easier and also gives a steady
+   distance; the cost is neck rotation.
+6. **Plumbing that is guessed, not verified:** `camera_from_device` (IMU axes → camera axes),
+   IMU vs capture timestamps, distortion-table direction and scaling, intrinsics scaling from
+   the reference dimensions.
+7. **Skin translucency.** Near-infrared light scatters under the skin, which can bias structured
+   light depth slightly deep. Unmodelled; will show up as a small systematic offset.
+8. **Storage and heat.** ~360 MB per 40 s scan; continuous TrueDepth plus file writing may
+   throttle on long sessions.
+
+## Next steps (in priority order)
+
+1. **Build the app and fix compile errors.** `brew install xcodegen; cd ios; xcodegen`, set the
+   signing team, run on the phone.
+2. **First captures of something rigid** (a mannequin head, a football, a box) to validate the
+   plumbing before scanning a person: `python3 scripts/reconstruct.py <session> --out out/x`,
+   look at `preview.png`, then `scripts/check_gravity.py` to confirm or correct
+   `camera_from_device`. Log IMU and capture timestamps side by side for a few frames.
+3. **Calibrate depth.** Scan an object of known size (a precision sphere, a gauge block, a box
+   measured with calipers). Fit a depth scale factor (and if needed a radial term) and add it as
+   a per-device correction in `pipeline.prepare_depth`. Also check the distortion handling:
+   straight edges should stay straight.
+4. **Measure the real noise** and update `SensorModel`: hold the phone still at 25, 35, 45 cm from
+   a matte wall, take the per-pixel standard deviation over time and the spatial correlation.
+   Re-run the benchmark with measured numbers.
+5. **Scan a person**, compare a few caliper measurements (head breadth, length, ear to ear over the
+   crown with a tape) against the mesh.
+6. **Tracking robustness:** add a colour term (hair and skin texture constrain the back-of-head
+   rotation), keep shoulders in view, try ARKit face tracking as a pose prior while the face is
+   visible, add relocalisation after tracking loss, and loop closure if real drift needs it.
+7. **On-device fusion in Metal** for live feedback (see above).
+8. **Print prep:** hollowing with a wall thickness, scale-to-size, 3MF export, optional colour
+   texture from the saved JPEGs.
+
+## Reproducing
+
+```sh
+cd python
+pip install -r requirements.txt
+python3 -m pytest -q tests          # unit tests, ~5 s
+python3 scripts/demo.py --all       # regenerates all of out/, ~12 min on 4 cores
+```
+
+The first run builds and caches the ground-truth mesh (~2 min).

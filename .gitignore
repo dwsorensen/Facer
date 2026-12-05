@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.DS_Store
+# generated data (big)
+python/data/
+python/out/**/*.ply
+python/out/**/*.stl
+python/out/**/*.npz
+!python/out/README.md
+# Xcode
+ios/*.xcodeproj/xcuserdata/
+ios/*.xcodeproj/project.xcworkspace/xcuserdata/
+ios/DerivedData/
+build/

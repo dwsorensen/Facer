@@ -1,0 +1,88 @@
+# Scan session format (version 1)
+
+One folder per scan. The iPhone app writes it to `Documents/Scans/<yyyyMMdd-HHmmss>/` (visible in
+the Files app and in Finder › iPhone › Files › HeadScan). The synthetic generator writes the same
+layout. `python/headscan/session.py` reads it.
+
+```
+<session>/
+  session.json
+  depth/000000.u16     one file per frame
+  color/000000.jpg     optional, same instant and orientation as the depth frame
+```
+
+## Depth files
+
+* Raw little-endian `uint16`, row-major, `height` rows of `width` values, no header.
+* Value × `depth.scale_m` = depth in metres. Default scale is 1e-4 (0.1 mm steps, max 6.55 m).
+  0 means no data.
+* Depth is the **z coordinate** along the optical axis (what AVDepthData's DepthFloat32 gives),
+  not the distance along the ray.
+* Stored in the sensor's **native buffer orientation** (landscape for the front camera),
+  **unmirrored**, unfiltered. Intrinsics refer to this buffer. Nothing is rotated.
+* A 640×480 frame is 600 KB. At 15 frames per second, a 40-second scan is about 360 MB.
+
+Why uint16 and not float16: float16 has only 10 mantissa bits, so at 0.25 to 0.5 m its step is
+0.24 mm. 0.1 mm fixed-point is finer, simpler to read, and easy to write from Swift.
+
+## session.json
+
+```jsonc
+{
+  "format": "headscan-session",
+  "version": 1,
+  "source": "truedepth" | "synthetic",
+  "created": "2026-12-05T15:04:05Z",
+  "device": "iPhone16,1",
+  "system": "26.1",
+  "scan_mode": "orbit" | "swivel",
+  "depth": {"width": 640, "height": 480, "scale_m": 0.0001, "filtered": false,
+            "orientation": "sensor-native"},
+
+  // pinhole intrinsics in depth-buffer pixels (pixel centres at integer coordinates),
+  // scaled from AVCameraCalibrationData.intrinsicMatrix by width / intrinsicMatrixReferenceDimensions
+  "intrinsics": {"fx": 595.1, "fy": 595.1, "cx": 318.2, "cy": 241.7, "width": 640, "height": 480},
+
+  // Apple's radial distortion model; null for synthetic data
+  "lens_distortion": {
+    "lookup_table": [...],          // lensDistortionLookupTable (undistorted point -> distorted point)
+    "inverse_lookup_table": [...],  // inverseLensDistortionLookupTable (distorted -> undistorted)
+    "center": [x, y]                // lensDistortionCenter, scaled to depth-buffer pixels
+  },
+  "calibration_raw": {...},         // the unscaled values as Apple reported them, for debugging
+
+  // rotation taking CoreMotion device axes into camera axes (row-major 3x3).
+  // Camera axes: x along a buffer row, y down the rows, z forward. UNVERIFIED on device:
+  // check with python/scripts/check_gravity.py.
+  "camera_from_device": [[0,-1,0],[1,0,0],[0,0,1]],
+
+  "frames": [
+    {
+      "index": 0,
+      "t": 12345.678,                       // capture timestamp, seconds (host clock)
+      "depth": "depth/000000.u16",
+      "color": "color/000000.jpg",          // optional
+      "gravity_device": [gx, gy, gz],       // CMDeviceMotion.gravity, units of g
+      "attitude_device_wxyz": [w, x, y, z], // CMDeviceMotion.attitude.quaternion, xArbitraryZVertical
+      "rotation_rate_device": [wx, wy, wz], // rad/s
+      "imu_t": 12345.676                    // timestamp of the IMU sample used
+    }
+  ],
+
+  // synthetic sessions only
+  "ground_truth": {
+    "mesh": "../gt_head_7.ply",             // relative to the session folder, metres
+    "poses_world_from_camera": [[[...4x4...]], ...],
+    "world_up": [0, 1, 0],
+    "sensor_model": {...}
+  }
+}
+```
+
+## Conventions used by the pipeline
+
+* Camera frame: x right along a buffer row, y down, z forward (OpenCV convention).
+* Poses are 4×4 **world ← camera** matrices.
+* The reconstruction's world frame has its origin at the first frame's camera, y up (against
+  gravity, from that frame's IMU sample), and z along the first view direction made horizontal.
+* Output STL is in millimetres with z up and the flat neck cut on z = 0.

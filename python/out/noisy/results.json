@@ -1,0 +1,53 @@
+{
+  "variant": "noisy",
+  "description": "twice the depth noise, blurrier, 5% random dropouts",
+  "frames": 380,
+  "seconds_tracking_and_fusion": 86.3,
+  "seconds_meshing": 5.6,
+  "seconds_per_frame": 0.227,
+  "tracking_lost_frames": 0,
+  "drift_max_mm": 4.966,
+  "drift_final_mm": 0.699,
+  "rot_drift_max_deg": 0.868,
+  "surface_error_mm": {
+    "skin (observed)": {
+      "rms": 0.252,
+      "mean": 0.198,
+      "median": 0.169,
+      "p95": 0.475,
+      "max": 1.995,
+      "n": 102229
+    },
+    "hair (observed)": {
+      "rms": 0.728,
+      "mean": 0.64,
+      "median": 0.617,
+      "p95": 1.24,
+      "max": 4.216,
+      "n": 80993
+    },
+    "hole-filled": {
+      "rms": 2.306,
+      "mean": 1.727,
+      "median": 1.345,
+      "p95": 5.3,
+      "max": 7.448,
+      "n": 5262
+    }
+  },
+  "skin_error_after_rigid_align_mm": {
+    "rms": 0.33,
+    "mean": 0.28,
+    "median": 0.266,
+    "p95": 0.598,
+    "max": 1.645,
+    "n": 51305
+  },
+  "skin_signed_bias_mm": -0.158,
+  "hole_filled_area_fraction": 0.0279,
+  "completeness_within_1mm": 0.9425,
+  "completeness_within_2mm": 0.9897,
+  "watertight": true,
+  "mesh_triangles": 195340,
+  "mesh_volume_cm3": 4074.6
+}

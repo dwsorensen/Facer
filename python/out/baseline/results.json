@@ -1,0 +1,53 @@
+{
+  "variant": "baseline",
+  "description": "assumed TrueDepth noise, 2 deg per frame, two loops, geometry-only tracking",
+  "frames": 380,
+  "seconds_tracking_and_fusion": 86.6,
+  "seconds_meshing": 4.1,
+  "seconds_per_frame": 0.228,
+  "tracking_lost_frames": 0,
+  "drift_max_mm": 1.666,
+  "drift_final_mm": 0.721,
+  "rot_drift_max_deg": 0.26,
+  "surface_error_mm": {
+    "skin (observed)": {
+      "rms": 0.109,
+      "mean": 0.08,
+      "median": 0.065,
+      "p95": 0.195,
+      "max": 1.815,
+      "n": 104661
+    },
+    "hair (observed)": {
+      "rms": 0.157,
+      "mean": 0.125,
+      "median": 0.108,
+      "p95": 0.301,
+      "max": 0.848,
+      "n": 77771
+    },
+    "hole-filled": {
+      "rms": 2.271,
+      "mean": 1.706,
+      "median": 1.348,
+      "p95": 5.268,
+      "max": 7.607,
+      "n": 5544
+    }
+  },
+  "skin_error_after_rigid_align_mm": {
+    "rms": 0.112,
+    "mean": 0.075,
+    "median": 0.053,
+    "p95": 0.216,
+    "max": 1.775,
+    "n": 52372
+  },
+  "skin_signed_bias_mm": 0.009,
+  "hole_filled_area_fraction": 0.0295,
+  "completeness_within_1mm": 0.9798,
+  "completeness_within_2mm": 0.9908,
+  "watertight": true,
+  "mesh_triangles": 186040,
+  "mesh_volume_cm3": 4116.9
+}

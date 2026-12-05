@@ -1,0 +1,53 @@
+{
+  "variant": "dark_hair",
+  "description": "almost no returns from hair",
+  "frames": 380,
+  "seconds_tracking_and_fusion": 81.0,
+  "seconds_meshing": 7.0,
+  "seconds_per_frame": 0.213,
+  "tracking_lost_frames": 0,
+  "drift_max_mm": 2.679,
+  "drift_final_mm": 0.72,
+  "rot_drift_max_deg": 0.525,
+  "surface_error_mm": {
+    "skin (observed)": {
+      "rms": 0.099,
+      "mean": 0.07,
+      "median": 0.055,
+      "p95": 0.18,
+      "max": 1.667,
+      "n": 103237
+    },
+    "hair (observed)": {
+      "rms": 0.466,
+      "mean": 0.368,
+      "median": 0.307,
+      "p95": 0.925,
+      "max": 1.924,
+      "n": 18041
+    },
+    "hole-filled": {
+      "rms": 0.778,
+      "mean": 0.463,
+      "median": 0.314,
+      "p95": 1.303,
+      "max": 7.372,
+      "n": 66965
+    }
+  },
+  "skin_error_after_rigid_align_mm": {
+    "rms": 0.125,
+    "mean": 0.091,
+    "median": 0.07,
+    "p95": 0.249,
+    "max": 1.398,
+    "n": 51731
+  },
+  "skin_signed_bias_mm": -0.004,
+  "hole_filled_area_fraction": 0.3557,
+  "completeness_within_1mm": 0.969,
+  "completeness_within_2mm": 0.9898,
+  "watertight": true,
+  "mesh_triangles": 212790,
+  "mesh_volume_cm3": 4107.1
+}

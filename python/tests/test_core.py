@@ -1,0 +1,107 @@
+"""Fast checks of the core pieces. Run: python3 -m pytest -q tests  (or python3 tests/test_core.py)"""
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import numpy as np  # noqa: E402
+
+from headscan.distortion import Undistorter  # noqa: E402
+from headscan.filters import vertex_normal_maps  # noqa: E402
+from headscan.icp import exp_so3, track  # noqa: E402
+from headscan.session import Intrinsics, Session, write_depth_u16  # noqa: E402
+from headscan.tsdf import TSDFVolume  # noqa: E402
+
+K = Intrinsics(300.0, 300.0, 159.5, 119.5, 320, 240)
+
+
+def sphere_depth(T_wc, center, radius, intr=K):
+    """z-depth of a sphere seen from pose T_wc (analytic ray-sphere intersection)."""
+    u, v = np.meshgrid(np.arange(intr.width), np.arange(intr.height))
+    d = np.stack([(u - intr.cx) / intr.fx, (v - intr.cy) / intr.fy, np.ones(u.shape)], -1)
+    dw = d @ T_wc[:3, :3].T
+    o = T_wc[:3, 3] - center
+    a = np.sum(dw * dw, -1)
+    b = 2 * dw @ o
+    c = o @ o - radius ** 2
+    disc = b * b - 4 * a * c
+    t = (-b - np.sqrt(np.maximum(disc, 0))) / (2 * a)
+    return np.where(disc > 0, t, 0).astype(np.float32)
+
+
+def test_session_roundtrip():
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "depth"))
+        d = np.random.default_rng(0).uniform(0.2, 0.6, (K.height, K.width)).astype(np.float32)
+        d[0, 0] = 0
+        write_depth_u16(os.path.join(tmp, "depth/000000.u16"), d)
+        meta = {"format": "headscan-session", "version": 1,
+                "depth": {"width": K.width, "height": K.height, "scale_m": 1e-4},
+                "intrinsics": K.__dict__, "frames": [{"index": 0, "t": 0, "depth": "depth/000000.u16"}]}
+        json.dump(meta, open(os.path.join(tmp, "session.json"), "w"))
+        s = Session.load(tmp)
+        back = s.read_depth(0)
+        assert back[0, 0] == 0
+        assert np.max(np.abs(back - d)) <= 0.5e-4 + 1e-7
+
+
+def test_identity_lut_is_noop():
+    d = np.random.default_rng(1).uniform(0.2, 0.6, (K.height, K.width)).astype(np.float32)
+    und = Undistorter(np.zeros(42), (K.cx, K.cy), K.width, K.height)
+    assert np.array_equal(und(d), d)
+
+
+def test_tsdf_raycast_recovers_sphere():
+    center, r = np.array([0, 0, 0.4]), 0.08
+    vol = TSDFVolume(center - 0.12, 0.002, (120, 120, 120), 0.008)
+    for ang in np.linspace(0, 2 * np.pi, 12, endpoint=False):
+        R = exp_so3(np.array([0, ang, 0]))
+        T = np.eye(4)
+        T[:3, :3] = R
+        T[:3, 3] = center - R @ np.array([0, 0, 0.4])
+        vol.integrate(sphere_depth(T, center, r), K, T)
+    V, N = vol.raycast(K, np.eye(4), 0.1, 1.0)
+    hit = np.linalg.norm(N, axis=-1) > 0
+    err = np.abs(np.linalg.norm(V[hit] - center, axis=-1) - r)
+    assert hit.sum() > 1000 and np.sqrt(np.mean(err ** 2)) < 3e-4
+
+
+def test_icp_recovers_small_motion():
+    # one sphere leaves all rotations about its centre free and two leave the rotation about
+    # the line through their centres free, so use three
+    def scene_depth(T):
+        out = np.zeros((K.height, K.width), np.float32)
+        for c, r in (([0.03, 0, 0.4], 0.06), ([-0.05, 0.03, 0.37], 0.03), ([-0.02, -0.06, 0.36], 0.025)):
+            d = sphere_depth(T, np.array(c), r)
+            out = np.where((d > 0) & ((out == 0) | (d < out)), d, out)
+        return out
+
+    vol = TSDFVolume(np.array([-0.15, -0.15, 0.25]), 0.002, (150, 150, 150), 0.008)
+    vol.integrate(scene_depth(np.eye(4)), K, np.eye(4))
+    T_true = np.eye(4)
+    T_true[:3, :3] = exp_so3(np.radians([1.0, -1.5, 0.5]))
+    T_true[:3, 3] = [0.004, -0.003, 0.005]
+    d = scene_depth(T_true)
+    meas, intrs = [], []
+    for s in (0.25, 0.5, 1.0):
+        k = K.scaled(s)
+        dd = d[::int(1 / s), ::int(1 / s)].copy() if s < 1 else d
+        V, N = vertex_normal_maps(np.ascontiguousarray(dd), k.fx, k.fy, k.cx, k.cy, 0.01)
+        meas.append((V, N))
+        intrs.append(k)
+    model = []
+    for k in intrs:
+        model.append(vol.raycast(k, np.eye(4), 0.1, 1.0))
+    T, info = track(meas, model, intrs, np.eye(4), np.eye(4), iters=(6, 6, 10), dist_thr=(0.03, 0.02, 0.01),
+                    pivot=np.array([0, 0, 0.4]))
+    assert info["ok"]
+    assert np.linalg.norm(T[:3, 3] - T_true[:3, 3]) < 5e-4
+    assert np.degrees(np.arccos(np.clip((np.trace(T[:3, :3].T @ T_true[:3, :3]) - 1) / 2, -1, 1))) < 0.1
+
+
+if __name__ == "__main__":
+    for name, f in list(globals().items()):
+        if name.startswith("test_"):
+            f()
+            print("ok", name)

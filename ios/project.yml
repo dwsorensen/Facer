@@ -1,0 +1,31 @@
+# XcodeGen spec. On the Mac:  brew install xcodegen && cd ios && xcodegen
+# then open HeadScan.xcodeproj, pick your team under Signing, plug in the phone, Run.
+name: HeadScan
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  HeadScan:
+    type: application
+    platform: iOS
+    sources: [HeadScan]
+    info:
+      path: HeadScan/Info.plist
+      properties:
+        CFBundleDisplayName: HeadScan
+        NSCameraUsageDescription: HeadScan uses the front depth camera to measure the shape of a head.
+        NSMotionUsageDescription: HeadScan uses motion data to guide the scan and to help line up frames.
+        UIFileSharingEnabled: true               # scans show up in Finder (iPhone > Files) and the Files app
+        LSSupportsOpeningDocumentsInPlace: true
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIApplicationSupportsIndirectInputEvents: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.headscan   # change to your own reverse-DNS id
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+        # DEVELOPMENT_TEAM: XXXXXXXXXX                     # or pick the team in Xcode

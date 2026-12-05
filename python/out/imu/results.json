@@ -1,0 +1,53 @@
+{
+  "variant": "imu",
+  "description": "baseline plus the gyro as a rotation prior",
+  "frames": 380,
+  "seconds_tracking_and_fusion": 87.1,
+  "seconds_meshing": 6.6,
+  "seconds_per_frame": 0.229,
+  "tracking_lost_frames": 0,
+  "drift_max_mm": 1.561,
+  "drift_final_mm": 0.706,
+  "rot_drift_max_deg": 0.243,
+  "surface_error_mm": {
+    "skin (observed)": {
+      "rms": 0.109,
+      "mean": 0.079,
+      "median": 0.064,
+      "p95": 0.194,
+      "max": 1.933,
+      "n": 104386
+    },
+    "hair (observed)": {
+      "rms": 0.157,
+      "mean": 0.125,
+      "median": 0.107,
+      "p95": 0.302,
+      "max": 0.793,
+      "n": 78300
+    },
+    "hole-filled": {
+      "rms": 2.337,
+      "mean": 1.756,
+      "median": 1.39,
+      "p95": 5.374,
+      "max": 7.617,
+      "n": 5332
+    }
+  },
+  "skin_error_after_rigid_align_mm": {
+    "rms": 0.096,
+    "mean": 0.062,
+    "median": 0.044,
+    "p95": 0.171,
+    "max": 1.774,
+    "n": 52188
+  },
+  "skin_signed_bias_mm": 0.007,
+  "hole_filled_area_fraction": 0.0284,
+  "completeness_within_1mm": 0.9798,
+  "completeness_within_2mm": 0.9908,
+  "watertight": true,
+  "mesh_triangles": 186048,
+  "mesh_volume_cm3": 4116.8
+}

@@ -1,0 +1,175 @@
+// Writes a scan session in the format the Python pipeline reads (docs/FORMAT.md):
+//
+//   Documents/Scans/<yyyyMMdd-HHmmss>/
+//     session.json
+//     depth/000000.u16   little-endian UInt16, row-major, sensor orientation, 0.1 mm units, 0 = no data
+//     color/000000.jpg   BGRA frame from the same instant, same orientation
+//
+// UNTESTED: written without a compiler.
+
+import AVFoundation
+import CoreImage
+import ImageIO
+import UIKit
+
+final class SessionWriter {
+    let root: URL
+    private(set) var frameCount = 0
+    private var frames: [[String: Any]] = []
+    private var calibration: [String: Any]?
+    private var depthSize = (width: 0, height: 0)
+    private let io = DispatchQueue(label: "headscan.io", qos: .utility)
+    private let ci = CIContext()
+    private let mode: String
+    private let depthScale: Float = 1e-4   // metres per count
+
+    init(mode: String) throws {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        root = docs.appendingPathComponent("Scans").appendingPathComponent(fmt.string(from: Date()))
+        for sub in ["depth", "color"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(sub),
+                                                    withIntermediateDirectories: true)
+        }
+        self.mode = mode
+    }
+
+    /// Called on the capture data queue. Copies what it needs and does file I/O on its own queue.
+    func append(depthData: AVDepthData, color: CVPixelBuffer?, time: Double, motion: MotionSample?) {
+        let map = depthData.depthDataMap
+        let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
+        if calibration == nil {
+            depthSize = (w, h)
+            calibration = SessionWriter.describe(depthData.cameraCalibrationData, width: w, height: h)
+        }
+        let u16 = SessionWriter.quantize(map, scale: depthScale)
+        let i = frameCount
+        frameCount += 1
+        let depthName = String(format: "depth/%06d.u16", i)
+        let colorName = String(format: "color/%06d.jpg", i)
+
+        var entry: [String: Any] = ["index": i, "t": time, "depth": depthName]
+        if color != nil { entry["color"] = colorName }
+        if let m = motion {
+            entry["gravity_device"] = [m.gravity.x, m.gravity.y, m.gravity.z]
+            entry["attitude_device_wxyz"] = [m.quaternion.w, m.quaternion.x, m.quaternion.y, m.quaternion.z]
+            entry["rotation_rate_device"] = [m.rotationRate.x, m.rotationRate.y, m.rotationRate.z]
+            entry["imu_t"] = m.t
+        }
+        frames.append(entry)
+
+        let ciImage = color.map { CIImage(cvPixelBuffer: $0) }
+        let root = self.root
+        let ci = self.ci
+        io.async {
+            u16.withUnsafeBytes { raw in
+                try? Data(raw).write(to: root.appendingPathComponent(depthName))
+            }
+            if let img = ciImage,
+               let jpg = ci.jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                               options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.85]) {
+                try? jpg.write(to: root.appendingPathComponent(colorName))
+            }
+        }
+    }
+
+    func finish(completion: @escaping (URL?, Error?) -> Void) {
+        let meta: [String: Any] = [
+            "format": "headscan-session",
+            "version": 1,
+            "source": "truedepth",
+            "created": ISO8601DateFormatter().string(from: Date()),
+            "device": SessionWriter.modelIdentifier(),
+            "system": UIDevice.current.systemVersion,
+            "scan_mode": mode,
+            "depth": ["width": depthSize.width, "height": depthSize.height, "scale_m": Double(depthScale),
+                      "filtered": false, "orientation": "sensor-native"],
+            "intrinsics": calibration?["intrinsics"] ?? NSNull(),
+            "lens_distortion": calibration?["lens_distortion"] ?? NSNull(),
+            "calibration_raw": calibration?["raw"] ?? NSNull(),
+            // UNVERIFIED GUESS: rotation taking CoreMotion device axes (x right, y toward the top of
+            // the phone, z out of the screen) into the front camera's native buffer axes (x along a
+            // buffer row, y down the rows, z forward out of the screen). It assumes the front
+            // buffer is upright when the phone is landscape with its top edge to the user's right.
+            // Check it on the device with python/scripts/check_gravity.py (see HANDOFF.md).
+            "camera_from_device": [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            "frames": frames,
+        ]
+        let root = self.root
+        io.async {
+            do {
+                let data = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted])
+                try data.write(to: root.appendingPathComponent("session.json"))
+                completion(root, nil)
+            } catch {
+                completion(nil, error)
+            }
+        }
+    }
+
+    // MARK: helpers
+
+    /// Float32 metres -> UInt16 counts of `scale` metres; NaN, <= 0 or out of range -> 0.
+    static func quantize(_ buf: CVPixelBuffer, scale: Float) -> [UInt16] {
+        CVPixelBufferLockBaseAddress(buf, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
+        let w = CVPixelBufferGetWidth(buf), h = CVPixelBufferGetHeight(buf)
+        let stride = CVPixelBufferGetBytesPerRow(buf) / MemoryLayout<Float32>.size
+        var out = [UInt16](repeating: 0, count: w * h)
+        guard let base = CVPixelBufferGetBaseAddress(buf)?.assumingMemoryBound(to: Float32.self) else { return out }
+        let inv = 1 / scale
+        for y in 0..<h {
+            let row = base + y * stride
+            for x in 0..<w {
+                let d = row[x]
+                if d.isFinite, d > 0 {
+                    let q = d * inv + 0.5
+                    out[y * w + x] = q < 65535 ? UInt16(q) : 0
+                }
+            }
+        }
+        return out   // UInt16 is little-endian on iPhone
+    }
+
+    /// Intrinsics scaled to the depth buffer, plus Apple's radial distortion lookup tables.
+    static func describe(_ cal: AVCameraCalibrationData?, width: Int, height: Int) -> [String: Any] {
+        guard let cal else { return [:] }
+        let K = cal.intrinsicMatrix   // column-major: columns.0.x = fx, columns.1.y = fy, columns.2 = (cx, cy, 1)
+        let ref = cal.intrinsicMatrixReferenceDimensions
+        let sx = Double(width) / Double(ref.width), sy = Double(height) / Double(ref.height)
+        let intr: [String: Any] = [
+            "fx": Double(K.columns.0.x) * sx, "fy": Double(K.columns.1.y) * sy,
+            "cx": Double(K.columns.2.x) * sx, "cy": Double(K.columns.2.y) * sy,
+            "width": width, "height": height,
+        ]
+        func floats(_ d: Data?) -> [Double] {
+            guard let d else { return [] }
+            return d.withUnsafeBytes { Array($0.bindMemory(to: Float32.self)).map(Double.init) }
+        }
+        let c = cal.lensDistortionCenter
+        let lens: [String: Any] = [
+            "lookup_table": floats(cal.lensDistortionLookupTable),
+            "inverse_lookup_table": floats(cal.inverseLensDistortionLookupTable),
+            "center": [Double(c.x) * sx, Double(c.y) * sy],
+            "note": "Apple radial magnification tables; center scaled to the depth buffer",
+        ]
+        let raw: [String: Any] = [
+            "intrinsic_matrix_columns": [[K.columns.0.x, K.columns.0.y, K.columns.0.z],
+                                         [K.columns.1.x, K.columns.1.y, K.columns.1.z],
+                                         [K.columns.2.x, K.columns.2.y, K.columns.2.z]].map { $0.map(Double.init) },
+            "reference_width": Double(ref.width), "reference_height": Double(ref.height),
+            "pixel_size_mm": Double(cal.pixelSize),
+            "lens_distortion_center_ref": [Double(c.x), Double(c.y)],
+        ]
+        return ["intrinsics": intr, "lens_distortion": lens, "raw": raw]
+    }
+
+    static func modelIdentifier() -> String {
+        var info = utsname()
+        uname(&info)
+        return withUnsafeBytes(of: &info.machine) { buf in
+            String(decoding: buf.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+    }
+}
