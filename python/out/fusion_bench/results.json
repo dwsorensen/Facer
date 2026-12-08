@@ -1,0 +1,90 @@
+{
+ "nearest@1.5mm": {
+  "skin_rms": 0.088,
+  "skin_p95": 0.147,
+  "skin_bias": -0.005,
+  "face_rms": 0.109,
+  "face_p95": 0.159,
+  "gt_to_rec_face_rms": 0.389,
+  "gt_to_rec_face_p95": 0.181,
+  "fuse_s": 4.4,
+  "triangles": 184732
+ },
+ "new@1.5mm": {
+  "skin_rms": 0.087,
+  "skin_p95": 0.144,
+  "skin_bias": -0.001,
+  "face_rms": 0.108,
+  "face_p95": 0.154,
+  "gt_to_rec_face_rms": 0.367,
+  "gt_to_rec_face_p95": 0.178,
+  "fuse_s": 7.1,
+  "triangles": 184982
+ },
+ "subpix@1.5mm": {
+  "skin_rms": 0.086,
+  "skin_p95": 0.143,
+  "skin_bias": -0.005,
+  "face_rms": 0.106,
+  "face_p95": 0.153,
+  "gt_to_rec_face_rms": 0.379,
+  "gt_to_rec_face_p95": 0.179,
+  "fuse_s": 5.5,
+  "triangles": 184212
+ },
+ "angle@1.5mm": {
+  "skin_rms": 0.087,
+  "skin_p95": 0.144,
+  "skin_bias": -0.001,
+  "face_rms": 0.105,
+  "face_p95": 0.151,
+  "gt_to_rec_face_rms": 0.376,
+  "gt_to_rec_face_p95": 0.179,
+  "fuse_s": 7.1,
+  "triangles": 185164
+ },
+ "nearest@1.0mm": {
+  "skin_rms": 0.077,
+  "skin_p95": 0.136,
+  "skin_bias": -0.01,
+  "face_rms": 0.093,
+  "face_p95": 0.135,
+  "gt_to_rec_face_rms": 0.228,
+  "gt_to_rec_face_p95": 0.149,
+  "fuse_s": 10.9,
+  "triangles": 423200
+ },
+ "new@1.0mm": {
+  "skin_rms": 0.074,
+  "skin_p95": 0.129,
+  "skin_bias": -0.006,
+  "face_rms": 0.089,
+  "face_p95": 0.126,
+  "gt_to_rec_face_rms": 0.254,
+  "gt_to_rec_face_p95": 0.145,
+  "fuse_s": 20.7,
+  "triangles": 423440
+ },
+ "nearest@0.75mm": {
+  "skin_rms": 0.074,
+  "skin_p95": 0.131,
+  "skin_bias": -0.008,
+  "face_rms": 0.086,
+  "face_p95": 0.128,
+  "gt_to_rec_face_rms": 0.231,
+  "gt_to_rec_face_p95": 0.149,
+  "fuse_s": 24.1,
+  "triangles": 765416
+ },
+ "new@0.75mm": {
+  "skin_rms": 0.073,
+  "skin_p95": 0.127,
+  "skin_bias": -0.004,
+  "face_rms": 0.086,
+  "face_p95": 0.121,
+  "gt_to_rec_face_rms": 0.247,
+  "gt_to_rec_face_p95": 0.141,
+  "fuse_s": 46.4,
+  "triangles": 765402
+ }
+}

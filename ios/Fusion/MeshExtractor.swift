@@ -118,9 +118,12 @@ extension FusedVolume {
             }
         }
         guard !heights.isEmpty else { return nil }
-        let cut = FusionMath.percentile(heights, 99.9) - settings.neckCutCM / 100
+        let cut = FusionMath.percentile(heights, 99.9) - settings.neckCutCM / 100   // (sorted twice; cheap next to meshing)
 
-        guard let field = closedField(cut: cut, minWeight: minWeight, sigmaVox: settings.radiusMM / 1000 / vs,
+        let top = FusionMath.percentile(heights, 99.9)
+        let prior = ShapePrior.radialMap(T: T, W: W, dims: dims, origin: origin, voxel: vs, up: up, top: top, cutHeight: cut,
+                                         minWeight: minWeight, freeWeight: Closing.freeWeight)
+        guard let field = closedField(cut: cut, minWeight: minWeight, prior: prior, sigmaVox: settings.radiusMM / 1000 / vs,
                                       keep: Float(1 - min(max(settings.strength, 0), 1))) else { return nil }
         let F = field.contents().bindMemory(to: Float.self, capacity: nv)
         var mesh = MarchingCubes.extract(F, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs)
@@ -151,7 +154,7 @@ extension FusedVolume {
 
     /// mesh.closed_field on the GPU: unobserved -> solid where enclosed (Closing), Gaussian-blurred (fully where data is thin,
     /// by 1 - keep elsewhere), cut plane.
-    private func closedField(cut: Double, minWeight: Float, sigmaVox: Double, keep: Float) -> MTLBuffer? {
+    private func closedField(cut: Double, minWeight: Float, prior: RadialMap?, sigmaVox: Double, keep: Float) -> MTLBuffer? {
         let nx = Int(dims.x), ny = Int(dims.y), nz = Int(dims.z)
         let nv = nx * ny * nz
         guard let F = device.makeBuffer(length: nv * 4, options: .storageModeShared),
@@ -168,38 +171,69 @@ extension FusedVolume {
         let sum = taps.reduce(0, +)
         taps = taps.map { $0 / sum }
 
-        // which unobserved space is enclosed (closing.py): cells of ~4.5 mm, rays out to 25 cm
-        let f = Closing.cellFactor(voxel)
-        let cx = (nx + f - 1) / f, cy = (ny + f - 1) / f, cz = (nz + f - 1) / f
-        guard let C = device.makeBuffer(length: cx * cy * cz, options: .storageModePrivate),
-              let H = device.makeBuffer(length: cx * cy * cz * 4, options: .storageModePrivate) else { return nil }
         let grid = MTLSize(width: nz, height: ny, depth: nx)
-        let cgrid = MTLSize(width: cz, height: cy, depth: cx)
         let tg = MTLSize(width: 32, height: 4, depth: 1)
-        var dimsF = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), Int32(f))
         var mwfw = SIMD2<Float>(minWeight, Closing.freeWeight)
-        var cdims = SIMD4<Int32>(Int32(cx), Int32(cy), Int32(cz), Int32((Closing.maxDistance / (Double(f) * voxel)).rounded()))
-        var mwfwFrac = SIMD4<Float>(minWeight, Closing.freeWeight, Closing.enclosedFraction, 0)
+        if let pr = prior {
+            // person-shaped prior (ShapePrior / prior.py): F <- observed ? tsdf : P, then relax
+            var rr = pr.r
+            guard let R = device.makeBuffer(bytes: &rr, length: rr.count * 4, options: .storageModeShared) else { return nil }
+            let (alpha, iters) = ShapePrior.diffusionSteps(voxel: voxel)
+            func f4(_ v: SIMD3<Double>, _ w: Double) -> SIMD4<Float> { SIMD4(Float(v.x), Float(v.y), Float(v.z), Float(w)) }
+            var pp = PriorGPU(c_h0: f4(pr.centre, pr.h0), e1_dh: f4(pr.e1, pr.dh), up_scale: f4(pr.up, trunc),
+                              e3_alpha: SIMD4(Float(pr.e3.x), Float(pr.e3.y), Float(pr.e3.z), alpha),
+                              dims_nh: SIMD4(dims.x, dims.y, dims.z, Int32(pr.nh)),
+                              mw_fw_nt: SIMD4(minWeight, Closing.freeWeight, Float(pr.nt), 0),
+                              origin_voxel: f4(origin, voxel))
+            let e = cb.makeComputeCommandEncoder()!
+            e.setComputePipelineState(pipe("prior_field"))
+            e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1); e.setBuffer(R, offset: 0, index: 2)
+            e.setBuffer(F, offset: 0, index: 3); e.setBuffer(B, offset: 0, index: 4)
+            e.setBytes(&pp, length: MemoryLayout<PriorGPU>.size, index: 5)
+            e.dispatchThreads(grid, threadsPerThreadgroup: tg)
+            e.endEncoding()
+            let relax = pipe("prior_relax")
+            for it in 0..<iters {
+                let (src, dst) = it % 2 == 0 ? (F, A) : (A, F)
+                let er = cb.makeComputeCommandEncoder()!
+                er.setComputePipelineState(relax)
+                er.setBuffer(src, offset: 0, index: 0); er.setBuffer(dst, offset: 0, index: 1); er.setBuffer(B, offset: 0, index: 2)
+                er.setBuffer(tsdf, offset: 0, index: 3); er.setBuffer(weight, offset: 0, index: 4)
+                er.setBytes(&pp, length: MemoryLayout<PriorGPU>.size, index: 5)
+                er.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                er.endEncoding()
+            }
+        } else {
+            // which unobserved space is enclosed (closing.py): cells of ~4.5 mm, rays out to 25 cm
+            let f = Closing.cellFactor(voxel)
+            let cx = (nx + f - 1) / f, cy = (ny + f - 1) / f, cz = (nz + f - 1) / f
+            guard let C = device.makeBuffer(length: cx * cy * cz, options: .storageModePrivate),
+                  let H = device.makeBuffer(length: cx * cy * cz * 4, options: .storageModePrivate) else { return nil }
+            let cgrid = MTLSize(width: cz, height: cy, depth: cx)
+            var dimsF = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), Int32(f))
+            var cdims = SIMD4<Int32>(Int32(cx), Int32(cy), Int32(cz), Int32((Closing.maxDistance / (Double(f) * voxel)).rounded()))
+            var mwfwFrac = SIMD4<Float>(minWeight, Closing.freeWeight, Closing.enclosedFraction, 0)
 
-        let ec = cb.makeComputeCommandEncoder()!
-        ec.setComputePipelineState(pipe("classify_cells"))
-        ec.setBuffer(tsdf, offset: 0, index: 0); ec.setBuffer(weight, offset: 0, index: 1); ec.setBuffer(C, offset: 0, index: 2)
-        ec.setBytes(&dimsF, length: 16, index: 3); ec.setBytes(&mwfw, length: 8, index: 4)
-        ec.dispatchThreads(cgrid, threadsPerThreadgroup: tg)
-        ec.endEncoding()
-        let ee = cb.makeComputeCommandEncoder()!
-        ee.setComputePipelineState(pipe("enclosed_cells"))
-        ee.setBuffer(C, offset: 0, index: 0); ee.setBuffer(H, offset: 0, index: 1)
-        ee.setBytes(&cdims, length: 16, index: 2)
-        ee.dispatchThreads(cgrid, threadsPerThreadgroup: tg)
-        ee.endEncoding()
-        let e0 = cb.makeComputeCommandEncoder()!
-        e0.setComputePipelineState(pipe("closed_init"))
-        e0.setBuffer(tsdf, offset: 0, index: 0); e0.setBuffer(weight, offset: 0, index: 1); e0.setBuffer(F, offset: 0, index: 2)
-        e0.setBuffer(H, offset: 0, index: 3)
-        e0.setBytes(&dimsF, length: 16, index: 4); e0.setBytes(&mwfwFrac, length: 16, index: 5)
-        e0.dispatchThreads(grid, threadsPerThreadgroup: tg)
-        e0.endEncoding()
+            let ec = cb.makeComputeCommandEncoder()!
+            ec.setComputePipelineState(pipe("classify_cells"))
+            ec.setBuffer(tsdf, offset: 0, index: 0); ec.setBuffer(weight, offset: 0, index: 1); ec.setBuffer(C, offset: 0, index: 2)
+            ec.setBytes(&dimsF, length: 16, index: 3); ec.setBytes(&mwfw, length: 8, index: 4)
+            ec.dispatchThreads(cgrid, threadsPerThreadgroup: tg)
+            ec.endEncoding()
+            let ee = cb.makeComputeCommandEncoder()!
+            ee.setComputePipelineState(pipe("enclosed_cells"))
+            ee.setBuffer(C, offset: 0, index: 0); ee.setBuffer(H, offset: 0, index: 1)
+            ee.setBytes(&cdims, length: 16, index: 2)
+            ee.dispatchThreads(cgrid, threadsPerThreadgroup: tg)
+            ee.endEncoding()
+            let e0 = cb.makeComputeCommandEncoder()!
+            e0.setComputePipelineState(pipe("closed_init"))
+            e0.setBuffer(tsdf, offset: 0, index: 0); e0.setBuffer(weight, offset: 0, index: 1); e0.setBuffer(F, offset: 0, index: 2)
+            e0.setBuffer(H, offset: 0, index: 3)
+            e0.setBytes(&dimsF, length: 16, index: 4); e0.setBytes(&mwfwFrac, length: 16, index: 5)
+            e0.dispatchThreads(grid, threadsPerThreadgroup: tg)
+            e0.endEncoding()
+        }
 
         let blur = pipe("blur_axis")
         var r = Int32(radius)

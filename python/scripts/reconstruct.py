@@ -70,6 +70,9 @@ def main():
     ap.add_argument("--neck-cut-cm", type=float, default=25.0, help="flat base this far below the crown")
     ap.add_argument("--z-max", type=float, default=None,
                     help="ignore depth beyond this (metres); default: the app's max_depth_m, else 0.8")
+    ap.add_argument("--refine", type=int, default=0, help="second-pass rounds: re-align frames to the model, head only")
+    ap.add_argument("--refine-voxel-mm", type=float, default=None, help="voxel size for the refined fusion")
+    ap.add_argument("--volume-cm", type=float, default=38.4, help="side of the (cubic) volume")
     a = ap.parse_args()
     a.session = resolve_session_path(os.path.expanduser(a.session))
     out = a.out or os.path.join("out", os.path.basename(os.path.normpath(a.session)))
@@ -79,10 +82,20 @@ def main():
     if a.z_max is None:
         a.z_max = float(sess.meta.get("max_depth_m") or 0.8)
     p = Params(frame_step=a.frame_step, max_frames=a.max_frames, voxel=a.voxel_mm / 1000,
-               volume_size=round(0.384 / (a.voxel_mm / 1000)) * a.voxel_mm / 1000,
+               volume_size=round(a.volume_cm / 100 / (a.voxel_mm / 1000)) * a.voxel_mm / 1000,
                use_imu=a.use_imu, z_max=a.z_max)
     print(f"{len(sess.frames)} frames in {a.session}")
     res = reconstruct(sess, p)
+    if a.refine:
+        from headscan.refine import refine
+        ok = [i.get("ok", True) for i in res.info]
+        print(f"first pass: {len(ok) - sum(ok)} frames lost; refining")
+        rv = a.refine_voxel_mm / 1000 if a.refine_voxel_mm else None
+        res.volume, res.poses, res.info = refine(sess, res.frame_ids, res.poses, res.volume, res.up, p,
+                                                 passes=a.refine, voxel=rv)
+    v = res.volume
+    np.savez_compressed(os.path.join(out, "volume.npz"), tsdf=v.tsdf.astype(np.float16), weight=v.weight.astype(np.float16),
+                        origin=v.origin, voxel=v.voxel, trunc=v.trunc, up=res.up)
     mesh = extract(res.volume, res.up, neck_cut_below_top=a.neck_cut_cm / 100)
     mesh.export(os.path.join(out, "head.ply"))
     pm = to_print_frame(mesh, res.up)

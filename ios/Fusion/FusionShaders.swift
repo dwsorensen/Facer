@@ -151,8 +151,10 @@ kernel void vertex_normal(device const float* D [[buffer(0)]], device float4* V 
 kernel void integrate(device float* tsdf [[buffer(0)]], device float* wgt [[buffer(1)]],
                       device const float* depth [[buffer(2)]], constant Intr& k [[buffer(3)]],
                       constant Pose& cw [[buffer(4)]], constant VolP& vp [[buffer(5)]],
-                      uint2 g [[thread_position_in_grid]]) {
+                      constant float4& fopt [[buffer(6)]], uint2 g [[thread_position_in_grid]]) {
+    // fopt: subpixel (0/1), edge jump (m), angle weighting (0/1), z_ref (m); see tsdf.py _integrate
     int nx = vp.dims.x, ny = vp.dims.y, nz = vp.dims.z;
+    bool subpix = fopt.x > 0.5f, anglew = fopt.z > 0.5f;
     int kk = g.x, j = g.y;
     if (kk >= nz || j >= ny) return;
     float vs = vp.origin_voxel.w;
@@ -186,11 +188,40 @@ kernel void integrate(device float* tsdf [[buffer(0)]], device float* wgt [[buff
             continue;
         }
         float ax = (float(u) - k.cx) / k.fx, ay = (float(v) - k.cy) / k.fy;
+        float wfac = 1.0f;
+        if (subpix || anglew) {
+            int u0 = int(floor(uf)), v0 = int(floor(vf));
+            if (u0 >= 0 && v0 >= 0 && u0 + 1 < k.w && v0 + 1 < k.h) {
+                float d00 = depth[v0 * k.w + u0], d10 = depth[v0 * k.w + u0 + 1];
+                float d01 = depth[(v0 + 1) * k.w + u0], d11 = depth[(v0 + 1) * k.w + u0 + 1];
+                float lo = min(min(d00, d10), min(d01, d11)), hi = max(max(d00, d10), max(d01, d11));
+                if (lo > 0.0f) {
+                    if (hi - lo > fopt.y) continue;   // depth edge: which surface this voxel sees is ambiguous
+                    if (subpix) {
+                        float fu = uf - float(u0), fv = vf - float(v0);
+                        d = (d00 * (1 - fu) + d10 * fu) * (1 - fv) + (d01 * (1 - fu) + d11 * fu) * fv;
+                        ax = (uf - k.cx) / k.fx; ay = (vf - k.cy) / k.fy;
+                    }
+                    if (anglew) {
+                        float dzu = 0.5f * ((d10 - d00) + (d11 - d01)), dzv = 0.5f * ((d01 - d00) + (d11 - d10));
+                        float3 tu = float3(dzu * ax + d / k.fx, dzu * ay, dzu);
+                        float3 tv = float3(dzv * ax, dzv * ay + d / k.fy, dzv);
+                        float3 nn = cross(tu, tv);
+                        float ln = length(nn);
+                        if (ln > 0.0f) {
+                            float cosi = abs(dot(nn, float3(ax, ay, 1.0f))) / (ln * sqrt(ax * ax + ay * ay + 1.0f));
+                            wfac = max(cosi, 0.1f);
+                        }
+                        wfac *= clamp((fopt.w / d) * (fopt.w / d), 0.25f, 2.0f);
+                    }
+                }
+            }
+        }
         float lam = sqrt(1.0f + ax * ax + ay * ay);
         float sdf = (d - c.z) * lam;
         if (sdf < -trunc) continue;
         float val = sdf / trunc;
-        float wt = wobs;
+        float wt = wobs * wfac;
         if (val > 1.0f) { val = 1.0f; wt = wfree; }
         float W = wgt[idx];
         tsdf[idx] = (tsdf[idx] * W + val * wt) / (W + wt);
@@ -408,6 +439,65 @@ kernel void closed_init(device const float* tsdf [[buffer(0)]], device const flo
 }
 
 // 1-D Gaussian along one axis with scipy's 'reflect' boundary (d c b a | a b c d | d c b a).
+// ---------------------------------------------------------------- shape prior (prior.py)
+// P = (radius around the head axis - r(height, angle)) / scale, clamped; unobserved voxels of F
+// start from P, observed ones keep their distance. Then prior_relax: screened diffusion.
+
+struct PriorP { float4 c_h0; float4 e1_dh; float4 up_scale; float4 e3_alpha; int4 dims_nh; float4 mw_fw_nt; float4 origin_voxel; };
+
+kernel void prior_field(device const float* tsdf [[buffer(0)]], device const float* wgt [[buffer(1)]],
+                        device const float* R [[buffer(2)]], device float* F [[buffer(3)]], device float* P [[buffer(4)]],
+                        constant PriorP& pp [[buffer(5)]], uint3 g [[thread_position_in_grid]]) {
+    int nx = pp.dims_nh.x, ny = pp.dims_nh.y, nz = pp.dims_nh.z, nh = pp.dims_nh.w;
+    int nt = int(pp.mw_fw_nt.z);
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    float3 p = pp.origin_voxel.xyz + (float3(x, y, z) + 0.5f) * pp.origin_voxel.w - pp.c_h0.xyz;
+    float lx = dot(pp.e1_dh.xyz, p), ly = dot(pp.up_scale.xyz, p), lz = dot(pp.e3_alpha.xyz, p);
+    float fh = (ly - pp.c_h0.w) / pp.e1_dh.w - 0.5f;
+    float v;
+    if (fh > float(nh - 1)) {
+        v = 1.0f;
+    } else {
+        fh = max(fh, 0.0f);
+        float ft = (atan2(lx, lz) + M_PI_F) / (2.0f * M_PI_F) * float(nt) - 0.5f;
+        int i0 = int(floor(fh)), i1 = min(i0 + 1, nh - 1);
+        float th = fh - float(i0);
+        float j0f = floor(ft);
+        float tt = ft - j0f;
+        int j0 = ((int(j0f) % nt) + nt) % nt, j1 = (j0 + 1) % nt;
+        float r = (R[i0 * nt + j0] * (1 - tt) + R[i0 * nt + j1] * tt) * (1 - th)
+                + (R[i1 * nt + j0] * (1 - tt) + R[i1 * nt + j1] * tt) * th;
+        v = clamp((sqrt(lx * lx + lz * lz) - r) / pp.up_scale.w, -1.0f, 1.0f);
+    }
+    P[i] = v;
+    float t = tsdf[i];
+    F[i] = observed(t, wgt[i], pp.mw_fw_nt.x, pp.mw_fw_nt.y) ? t : v;
+}
+
+kernel void prior_relax(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
+                        device const float* P [[buffer(2)]], device const float* tsdf [[buffer(3)]],
+                        device const float* wgt [[buffer(4)]], constant PriorP& pp [[buffer(5)]],
+                        uint3 g [[thread_position_in_grid]]) {
+    int nx = pp.dims_nh.x, ny = pp.dims_nh.y, nz = pp.dims_nh.z;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    if (observed(tsdf[i], wgt[i], pp.mw_fw_nt.x, pp.mw_fw_nt.y)) { dst[i] = src[i]; return; }
+    uint sx = uint(ny) * uint(nz), sy = uint(nz);
+    float s = 0.0f;
+    int n = 0;
+    if (x > 0) { s += src[i - sx]; n++; }
+    if (x < nx - 1) { s += src[i + sx]; n++; }
+    if (y > 0) { s += src[i - sy]; n++; }
+    if (y < ny - 1) { s += src[i + sy]; n++; }
+    if (z > 0) { s += src[i - 1]; n++; }
+    if (z < nz - 1) { s += src[i + 1]; n++; }
+    float a = pp.e3_alpha.w;
+    dst[i] = (1.0f - a) * s / float(n) + a * P[i];
+}
+
 kernel void blur_axis(device const float* in [[buffer(0)]], device float* out [[buffer(1)]],
                       constant int4& dims_axis [[buffer(2)]], constant float* taps [[buffer(3)]],
                       constant int& radius [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {

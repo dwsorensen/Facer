@@ -16,14 +16,30 @@ from scipy.ndimage import gaussian_filter
 from .tsdf import TSDFVolume
 
 
+# unobserved space: "prior" (prior.py) or "enclosure" (closing.py only); reach: how far observed
+# data carry into a hole before the prior takes over (screened diffusion length), metres
+CLOSING = {"mode": "prior", "reach": 0.006, "scale_trunc": 1.0}
+
+
 def closed_field(vol: TSDFVolume, up, cut_height, min_weight=0.5, fill_blur_vox=1.5):
-    """Signed field (negative inside): never-seen space is solid only where the observed
-    surface encloses it (closing.py), and everything below the cut is empty."""
+    """Signed field (negative inside). Unobserved space: the person-shaped prior relaxed from
+    the observed data (prior.py), or if no template fits, solid only where the observed
+    surface encloses it (closing.py). Everything below the cut is empty."""
     from .closing import observed, unseen_field
 
     F = vol.tsdf.copy()
     seen = observed(vol.tsdf, vol.weight, min_weight)
-    F[~seen] = unseen_field(vol.tsdf, vol.weight, vol.voxel, min_weight)[~seen]
+    rm = None
+    if CLOSING["mode"] == "prior":
+        from .prior import diffusion_steps, fill_unobserved, radial_map, template_field
+        rm = radial_map(vol, up, cut_height, min_weight, verbose=True)
+    if rm is not None:
+        P = template_field(vol.origin, vol.voxel, *vol.tsdf.shape, rm["B"], rm["c"], rm["h0"], rm["dh"], rm["r"],
+                           vol.trunc * CLOSING["scale_trunc"])
+        alpha, iters = diffusion_steps(vol.voxel, CLOSING["reach"])
+        F = fill_unobserved(F, seen, P, alpha, iters)
+    else:
+        F[~seen] = unseen_field(vol.tsdf, vol.weight, vol.voxel, min_weight)[~seen]
     # smooth only where data is thin, so fills are not staircased but observed detail is kept
     if fill_blur_vox > 0:
         Fb = gaussian_filter(F, fill_blur_vox)

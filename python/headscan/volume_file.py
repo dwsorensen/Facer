@@ -40,6 +40,11 @@ def read_volume(path):
     """-> (TSDFVolume, up) with tsdf/weight as float32 arrays."""
     from .tsdf import TSDFVolume
 
+    if str(path).endswith(".npz"):     # written by scripts/reconstruct.py
+        z = np.load(path)
+        vol = TSDFVolume(z["origin"], float(z["voxel"]), z["tsdf"].shape, float(z["trunc"]))
+        vol.tsdf, vol.weight = z["tsdf"].astype(np.float32), z["weight"].astype(np.float32)
+        return vol, np.array(z["up"], float)
     data = open(path, "rb").read()
     assert data[:4] == b"FCRV", "not a Facer volume"
     hl = struct.unpack_from("<I", data, 4)[0]

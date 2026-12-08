@@ -28,6 +28,10 @@ struct FusionParams {
     var headCenterOffset = 0.08       // metres behind frame 0's face points
     var crownMargin = 0.06            // volume top this far above the highest point in frame 0
     var maxWeight = 64.0
+    var subpixel = true               // bilinear depth when fusing (tsdf.py _integrate subpix)
+    var edgeJump = 0.01               // ... unless the 4 pixels disagree by more (a depth edge: skipped)
+    var angleWeight = true            // weight samples by cos(incidence) * (zRef / depth)^2
+    var zRef = 0.35
 
     /// The Python pipeline's defaults (256^3 cube), for like-for-like comparisons.
     static var pythonReference: FusionParams {
@@ -61,6 +65,7 @@ struct PoseGPU { var r0, r1, r2: SIMD4<Float> }
 struct VolGPU { var originVoxel: SIMD4<Float>; var dims: SIMD4<Int32>; var params: SIMD4<Float> }
 struct PrepGPU { var zmin, zmax, relJump: Float; var radius: Int32 }
 struct IcpGPU { var distThr, cosThr, huber: Float; var n: Int32; var pivot: SIMD4<Float> }
+struct PriorGPU { var c_h0, e1_dh, up_scale, e3_alpha: SIMD4<Float>; var dims_nh: SIMD4<Int32>; var mw_fw_nt, origin_voxel: SIMD4<Float> }
 
 extension FusionIntrinsics {
     var gpu: IntrGPU {
@@ -308,6 +313,8 @@ final class FusionEngine {
             e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 3)
             e.setBytes(&cw, length: MemoryLayout<PoseGPU>.size, index: 4)
             e.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 5)
+            var fo = SIMD4<Float>(params.subpixel ? 1 : 0, Float(params.edgeJump), params.angleWeight ? 1 : 0, Float(params.zRef))
+            e.setBytes(&fo, length: 16, index: 6)
         }
     }
 

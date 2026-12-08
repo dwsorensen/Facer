@@ -2,52 +2,52 @@
   "variant": "baseline",
   "description": "assumed TrueDepth noise, 2 deg per frame, two loops, geometry-only tracking",
   "frames": 380,
-  "seconds_tracking_and_fusion": 36.5,
-  "seconds_meshing": 2.2,
-  "seconds_per_frame": 0.096,
+  "seconds_tracking_and_fusion": 41.3,
+  "seconds_meshing": 4.8,
+  "seconds_per_frame": 0.109,
   "tracking_lost_frames": 0,
-  "drift_max_mm": 1.544,
-  "drift_final_mm": 0.721,
-  "rot_drift_max_deg": 0.257,
+  "drift_max_mm": 1.668,
+  "drift_final_mm": 0.732,
+  "rot_drift_max_deg": 0.267,
   "surface_error_mm": {
     "skin (observed)": {
-      "rms": 0.11,
-      "mean": 0.08,
-      "median": 0.065,
-      "p95": 0.196,
-      "max": 1.685,
-      "n": 104246
+      "rms": 0.116,
+      "mean": 0.087,
+      "median": 0.072,
+      "p95": 0.212,
+      "max": 1.467,
+      "n": 104721
     },
     "hair (observed)": {
       "rms": 0.156,
       "mean": 0.125,
-      "median": 0.106,
-      "p95": 0.301,
-      "max": 0.884,
-      "n": 78770
+      "median": 0.107,
+      "p95": 0.3,
+      "max": 0.875,
+      "n": 78527
     },
     "hole-filled": {
-      "rms": 2.319,
-      "mean": 1.632,
-      "median": 0.936,
-      "p95": 5.208,
-      "max": 5.855,
-      "n": 4985
+      "rms": 1.204,
+      "mean": 0.891,
+      "median": 0.667,
+      "p95": 2.699,
+      "max": 3.614,
+      "n": 4864
     }
   },
   "skin_error_after_rigid_align_mm": {
-    "rms": 0.093,
-    "mean": 0.062,
-    "median": 0.045,
-    "p95": 0.16,
-    "max": 1.687,
-    "n": 51937
+    "rms": 0.106,
+    "mean": 0.075,
+    "median": 0.06,
+    "p95": 0.189,
+    "max": 1.429,
+    "n": 52094
   },
-  "skin_signed_bias_mm": 0.008,
-  "hole_filled_area_fraction": 0.0265,
-  "completeness_within_1mm": 0.9832,
-  "completeness_within_2mm": 0.9895,
+  "skin_signed_bias_mm": 0.029,
+  "hole_filled_area_fraction": 0.0259,
+  "completeness_within_1mm": 0.9867,
+  "completeness_within_2mm": 0.9955,
   "watertight": true,
-  "mesh_triangles": 185284,
-  "mesh_volume_cm3": 4106.0
+  "mesh_triangles": 185376,
+  "mesh_volume_cm3": 4109.4
 }

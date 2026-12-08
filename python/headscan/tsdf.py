@@ -27,11 +27,13 @@ class TSDFVolume:
         self.tsdf = np.ones(self.dims, np.float32)
         self.weight = np.zeros(self.dims, np.float32)
 
-    def integrate(self, depth, intr, T_wc, weight=1.0, free_weight=0.5):
+    def integrate(self, depth, intr, T_wc, weight=1.0, free_weight=0.5, subpix=True, edge_jump=0.01,
+                  angle_weight=True, z_ref=0.35):
         T_cw = np.linalg.inv(T_wc)
         _integrate(self.tsdf, self.weight, self.origin, self.voxel, T_cw[:3, :3].copy(), T_cw[:3, 3].copy(),
                    intr.fx, intr.fy, intr.cx, intr.cy, depth.astype(np.float32), self.trunc,
-                   float(weight), float(free_weight), self.max_weight)
+                   float(weight), float(free_weight), self.max_weight,
+                   bool(subpix), float(edge_jump), bool(angle_weight), float(z_ref))
 
     def raycast(self, intr, T_wc, z_near=0.1, z_far=1.0):
         """World-frame vertex and normal maps seen from pose T_wc (zeros where no surface)."""
@@ -45,7 +47,13 @@ class TSDFVolume:
 
 
 @njit(parallel=True, cache=True, fastmath=True)
-def _integrate(tsdf, weight, origin, vs, R, t, fx, fy, cx, cy, depth, trunc, w_obs, w_free, w_max):
+def _integrate(tsdf, weight, origin, vs, R, t, fx, fy, cx, cy, depth, trunc, w_obs, w_free, w_max,
+               subpix, edge_jump, angle_w, z_ref):
+    """subpix: bilinear depth between the 4 pixels around the projection when they agree within
+    edge_jump (else nearest pixel; on a depth edge, i.e. valid pixels disagreeing, the surface
+    update is skipped). angle_w: weight each surface sample by cos(incidence) (estimated
+    from the same 4 pixels, floor 0.1) times (z_ref / depth)^2 clipped to [0.25, 2]
+    (structured-light noise grows ~ z^2 / sqrt(cos))."""
     nx, ny, nz = tsdf.shape
     h, w = depth.shape
     for i in prange(nx):
@@ -78,12 +86,53 @@ def _integrate(tsdf, weight, origin, vs, R, t, fx, fy, cx, cy, depth, trunc, w_o
                         tsdf[i, j, k] = (tsdf[i, j, k] * W + w_free) / (W + w_free)
                         weight[i, j, k] = min(W + w_free, w_max)
                     continue
-                lam = np.sqrt(1.0 + ((u - cx) / fx) ** 2 + ((v - cy) / fy) ** 2)
+                ax = (u - cx) / fx
+                ay = (v - cy) / fy
+                wfac = 1.0
+                if subpix or angle_w:
+                    u0 = int(np.floor(uf))
+                    v0 = int(np.floor(vf))
+                    if u0 >= 0 and v0 >= 0 and u0 + 1 < w and v0 + 1 < h:
+                        d00 = depth[v0, u0]
+                        d10 = depth[v0, u0 + 1]
+                        d01 = depth[v0 + 1, u0]
+                        d11 = depth[v0 + 1, u0 + 1]
+                        lo = min(min(d00, d10), min(d01, d11))
+                        hi = max(max(d00, d10), max(d01, d11))
+                        if lo > 0.0:
+                            if hi - lo > edge_jump:
+                                continue  # depth edge: which surface this voxel sees is ambiguous
+                            if subpix:
+                                fu = uf - u0
+                                fv = vf - v0
+                                d = (d00 * (1 - fu) + d10 * fu) * (1 - fv) + (d01 * (1 - fu) + d11 * fu) * fv
+                                ax = (uf - cx) / fx
+                                ay = (vf - cy) / fy
+                            if angle_w:
+                                # tangents of P(u, v) = depth * (ax, ay, 1) along u and v
+                                dzu = 0.5 * ((d10 - d00) + (d11 - d01))
+                                dzv = 0.5 * ((d01 - d00) + (d11 - d10))
+                                tux = dzu * ax + d / fx
+                                tuy = dzu * ay
+                                tuz = dzu
+                                tvx = dzv * ax
+                                tvy = dzv * ay + d / fy
+                                tvz = dzv
+                                nxx = tuy * tvz - tuz * tvy
+                                nyy = tuz * tvx - tux * tvz
+                                nzz = tux * tvy - tuy * tvx
+                                nn = np.sqrt(nxx * nxx + nyy * nyy + nzz * nzz)
+                                rr = np.sqrt(ax * ax + ay * ay + 1.0)
+                                if nn > 0.0:
+                                    cosi = abs(nxx * ax + nyy * ay + nzz) / (nn * rr)
+                                    wfac = max(cosi, 0.1)
+                                wfac *= min(max((z_ref / d) ** 2, 0.25), 2.0)
+                lam = np.sqrt(1.0 + ax * ax + ay * ay)
                 sdf = (d - z) * lam
                 if sdf < -trunc:
                     continue
                 val = sdf / trunc
-                wt = w_obs
+                wt = w_obs * wfac
                 if val > 1.0:
                     val = 1.0
                     wt = w_free

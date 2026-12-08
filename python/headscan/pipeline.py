@@ -28,6 +28,8 @@ class Params:
     z_min: float = 0.15
     z_max: float = 0.80            # returns beyond this are background / free space
     edge_rel_jump: float = 0.03
+    subpix: bool = True            # bilinear depth lookup when fusing (tsdf._integrate)
+    angle_weight: bool = True      # weight fused samples by incidence angle and distance
     edge_radius: int = 1
     track_scale: float = 0.5       # finest tracking level relative to the depth image
     iters: tuple = (4, 5, 8)       # coarse -> fine
@@ -132,7 +134,7 @@ def reconstruct(sess: Session, p: Params | None = None, progress=None) -> Result
     vol = TSDFVolume(origin, p.voxel, (n, n, n), p.trunc)
     pivot = np.array([c[0], top - 0.10, c[2]])  # roughly the middle of the skull
 
-    vol.integrate(fuse0, intr, T_wc0)
+    vol.integrate(fuse0, intr, T_wc0, subpix=p.subpix, angle_weight=p.angle_weight)
     poses = [T_wc0]
     infos = [dict(ok=True, n=0)]
     T_prev = T_wc0
@@ -160,7 +162,7 @@ def reconstruct(sess: Session, p: Params | None = None, progress=None) -> Result
             T_prev = T
             R_att_prev = R_att
             continue
-        vol.integrate(fuse, intr, T)
+        vol.integrate(fuse, intr, T, subpix=p.subpix, angle_weight=p.angle_weight)
         vel = T @ np.linalg.inv(T_prev)
         T_prev = T
         R_att_prev = R_att

@@ -17,7 +17,7 @@ from numba import njit, prange
 
 
 @njit(parallel=True, cache=True, fastmath=True)
-def _accumulate(Vc, Nc, R, t, Vm, Nm, Rp, tp, fx, fy, cx, cy, dist_thr, cos_thr, huber, piv):
+def _accumulate(Vc, Nc, R, t, Vm, Nm, Rp, tp, fx, fy, cx, cy, dist_thr, cos_thr, huber, piv, roi):
     h, w, _ = Vc.shape
     hm, wm, _ = Vm.shape
     rows = np.zeros((h, 29))   # 21 upper-triangle of A, 6 of b, sum r^2, count
@@ -36,6 +36,12 @@ def _accumulate(Vc, Nc, R, t, Vm, Nm, Rp, tp, fx, fy, cx, cy, dist_thr, cos_thr,
             px = R[0, 0] * Vc[v, u, 0] + R[0, 1] * Vc[v, u, 1] + R[0, 2] * vz + t[0]
             py = R[1, 0] * Vc[v, u, 0] + R[1, 1] * Vc[v, u, 1] + R[1, 2] * vz + t[1]
             pz = R[2, 0] * Vc[v, u, 0] + R[2, 1] * Vc[v, u, 1] + R[2, 2] * vz + t[2]
+            if roi[3] > 0.0:  # only points within roi[3] of roi[:3] (head-only tracking)
+                ddx = px - roi[0]
+                ddy = py - roi[1]
+                ddz = pz - roi[2]
+                if ddx * ddx + ddy * ddy + ddz * ddz > roi[3] * roi[3]:
+                    continue
             nwx = R[0, 0] * nx0 + R[0, 1] * ny0 + R[0, 2] * nz0
             nwy = R[1, 0] * nx0 + R[1, 1] * ny0 + R[1, 2] * nz0
             nwz = R[2, 0] * nx0 + R[2, 1] * ny0 + R[2, 2] * nz0
@@ -123,7 +129,7 @@ def log_so3(R):
 
 def track(levels_meas, levels_model, intr_levels, T_init, T_model, iters=(4, 5, 8),
           dist_thr=(0.03, 0.02, 0.012), cos_thr=0.7, huber=0.003, sigma_data=0.0015,
-          R_prior=None, sigma_prior_rad=None, pivot=None):
+          R_prior=None, sigma_prior_rad=None, pivot=None, roi=None):
     """Estimate world<-camera pose of the new frame.
 
     levels_meas / levels_model: lists (coarse first) of (V, N) maps. Measured maps are in the
@@ -133,9 +139,11 @@ def track(levels_meas, levels_model, intr_levels, T_init, T_model, iters=(4, 5, 
     of a round skull), because the data term is many orders of magnitude stiffer elsewhere.
     pivot: point the rotation increments turn about (use the head centre: it decouples rotation
     from translation and makes the conditioning numbers meaningful).
+    roi: optional (x, y, z, radius) in world: only measured points inside this sphere are used.
     Returns (T, info) with info = dict(rms, n, min_eig, ...).
     """
     piv = np.zeros(3) if pivot is None else np.asarray(pivot, float)
+    roi_a = np.zeros(4) if roi is None else np.asarray(roi, float)
     T = T_init.copy()
     Rp = T_model[:3, :3].copy()
     tp = T_model[:3, 3].copy()
@@ -144,7 +152,7 @@ def track(levels_meas, levels_model, intr_levels, T_init, T_model, iters=(4, 5, 
             zip(levels_meas, levels_model, intr_levels, iters, dist_thr)):
         for _ in range(n_it):
             acc = _accumulate(Vc, Nc, T[:3, :3].copy(), T[:3, 3].copy(), Vm, Nm, Rp, tp,
-                              intr.fx, intr.fy, intr.cx, intr.cy, dthr, cos_thr, huber, piv)
+                              intr.fx, intr.fy, intr.cx, intr.cy, dthr, cos_thr, huber, piv, roi_a)
             A, b, sse, n = _unpack(acc)
             if n < 50:
                 info.update(ok=False, n=int(n))
