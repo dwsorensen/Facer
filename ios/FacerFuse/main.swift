@@ -45,6 +45,9 @@ let remeshPath = option("--remesh")
 let viewAzimuth = Float(option("--az").flatMap(Double.init) ?? 0)
 let detailMM = option("--detail").flatMap(Double.init)       // second pass at this voxel size (DetailPass)
 let detailPasses = option("--detail-passes").flatMap(Int.init) ?? 2
+let liveSkip = option("--live-skip").flatMap(Int.init) ?? 1     // first pass sees every n-th frame (phone GPU behind)
+let budgetMB = option("--budget-mb").flatMap(Int.init)             // detail pass memory budget
+let noGate = flag("--no-gate")
 var settings = python ? MeshSettings.python : MeshSettings()
 if let c = option("--cut").flatMap(Double.init) { settings.neckCutCM = c }
 if let v = option("--radius").flatMap(Double.init) { settings.radiusMM = v }
@@ -114,10 +117,13 @@ do {
     print("\(s.frames.count) frames in \(root.path), fusing \(n)")
     var params = python ? FusionParams.pythonReference : FusionParams()
     if !python, let z = s.maxDepth { params.zMax = z }   // as recorded ("exclude beyond")
+    if noGate { params.gateMove = 10; params.gateRotDeg = 180; params.maxFuseRms = 1 }
     let eng = try FusionEngine(intrinsics: s.intrinsics, remap: s.remap, params: params)
     print("GPU: \(eng.device.name), volume \(eng.dims.x) x \(eng.dims.y) x \(eng.dims.z)")
     var tRead = 0.0, tFuse = 0.0
-    for i in 0..<n {
+    var frameIds: [Int] = []
+    for i in stride(from: 0, to: n, by: liveSkip) {
+        frameIds.append(i)
         let a = Date()
         let d = try s.readDepth(i)
         tRead += Date().timeIntervalSince(a)
@@ -125,7 +131,7 @@ do {
         if i == 0 {
             try eng.begin(depth: d, gravityCamera: s.gravityCamera(0))
         } else {
-            let info = eng.add(depth: d)
+            let info = eng.add(depth: d, gap: liveSkip)
             if i % 50 == 0 || !info.ok {
                 print(String(format: "frame %4d  ok %@  pairs %5d  rms %.2f mm", i, info.ok ? "y" : "n", info.pairs, info.rmsMetres * 1e3))
             }
@@ -135,10 +141,14 @@ do {
     var model = eng
     if let mm = detailMM {
         let a = Date()
-        let (fine, st) = try DetailPass.run(session: s, coarse: eng, frames: Array(0..<n), poses: eng.poses, ok: eng.infos.map(\.ok),
-                                             voxel: mm / 1000, passes: detailPasses, maxDepth: params.zMax)
-        print(String(format: "detail pass: %d x %d x %d at %.2f mm, head-only fit median %.2f mm, fused %d/%d frames, %.1f s",
-                     st.dims.x, st.dims.y, st.dims.z, mm, st.medianFitMM, st.used, st.frames, Date().timeIntervalSince(a)))
+        guard let (P, ok) = DetailPass.sessionPoses(count: n, frameIds: frameIds, poses: eng.poses, tracked: eng.infos.map(\.ok))
+        else { fail("nothing tracked") }
+        let (fine, st) = try DetailPass.run(session: s, coarse: eng, frames: Array(0..<n), poses: P, ok: ok,
+                                             voxel: mm / 1000, depthBelowCrown: max(settings.neckCutCM / 100 + 0.04, 0.30),
+                                             memoryBudget: budgetMB.map { $0 << 20 }, passes: detailPasses, maxDepth: params.zMax)
+        print(String(format: "detail pass: %d x %d x %d at %.2f mm (asked %.2f), head-only fit median %.2f mm, fused %d/%d frames, %.1f s, peak est. %.0f MB",
+                     st.dims.x, st.dims.y, st.dims.z, st.voxel * 1000, mm, st.medianFitMM, st.used, st.frames, Date().timeIntervalSince(a),
+                     Double(DetailPass.peakBytes(size: SIMD3(Double(st.dims.x), Double(st.dims.y), Double(st.dims.z)) * st.voxel, voxel: st.voxel)) / 1e6))
         model = fine
     }
     let c = Date()
@@ -150,13 +160,13 @@ do {
     for p in pv { lo = simd_min(lo, p); hi = simd_max(hi, p) }
     let filled = Double(mesh.confidence.filter { $0 < 0.5 }.count) / Double(max(mesh.confidence.count, 1)) * 100
     print(String(format: "read %.1f s, fuse %.1f s (%.1f ms/frame), mesh %.1f s; %d lost",
-                 tRead, tFuse, tFuse / Double(n) * 1e3, tMesh, lost))
+                 tRead, tFuse, tFuse / Double(frameIds.count) * 1e3, tMesh, lost))
     print(String(format: "%d triangles, %.0f x %.0f x %.0f mm, %.1f%% of vertices hole-filled, total %.1f s",
                  mesh.faces.count, hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, filled, Date().timeIntervalSince(t0)))
 
     func rows(_ T: simd_double4x4) -> [[Double]] { (0..<4).map { r in (0..<4).map { c in T[c][r] } } }
     let info: [[String: Any]] = eng.infos.map { ["ok": $0.ok, "n": $0.pairs, "rms": $0.rmsMetres] }
-    let json: [String: Any] = ["frame_ids": Array(0..<n), "poses_world_from_camera": eng.poses.map(rows),
+    let json: [String: Any] = ["frame_ids": frameIds, "poses_world_from_camera": eng.poses.map(rows),
                                "world_from_camera0": rows(eng.poses[0]), "info": info,
                                "up": [eng.up.x, eng.up.y, eng.up.z], "cut_height": mesh.cutHeight, "origin": [eng.origin.x, eng.origin.y, eng.origin.z]]
     try JSONSerialization.data(withJSONObject: json).write(to: out.appendingPathComponent("poses.json"))

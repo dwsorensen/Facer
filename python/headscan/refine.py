@@ -33,6 +33,7 @@ def head_centre(vol: TSDFVolume, up, min_w=0.5):
 
 
 def fine_box(vol: TSDFVolume, up, min_w=0.5, depth_below_crown=0.46, radius=0.30, margin=0.02):
+    # the app passes the neck cut + 4 cm (at least 30 cm) as depth_below_crown
     """(origin, size) of a box around the person: observed surface within `radius` of the head
     axis and less than `depth_below_crown` below the crown (deep enough for any base cut the
     editor allows), plus `margin`, clipped to the volume."""
@@ -53,7 +54,7 @@ def fine_box(vol: TSDFVolume, up, min_w=0.5, depth_below_crown=0.46, radius=0.30
 
 def refine(sess, frame_ids, poses, vol: TSDFVolume, up, p: Params, passes=2, voxel=None,
            roi_radius=0.15, max_rms=None, dist_thr=(0.02, 0.012, 0.008), verbose=True, fuse_opts=None,
-           ok=None):
+           ok=None, depth_below_crown=0.46):
     """Returns (volume, poses, infos). poses: world<-camera per frame id, as from reconstruct();
     ok: per frame, whether the first pass tracked it (frames it lost have no usable pose and are
     left out). A re-alignment that moves a frame implausibly far (pipeline.plausible) is dropped."""
@@ -86,7 +87,7 @@ def refine(sess, frame_ids, poses, vol: TSDFVolume, up, p: Params, passes=2, vox
         use = rms <= thr
         vs = voxel or vol.voxel
         if it == 0:
-            box_o, box_s = fine_box(vol, up)
+            box_o, box_s = fine_box(vol, up, depth_below_crown=depth_below_crown)
         n = tuple(int(np.ceil(s / vs)) for s in box_s)
         nv = TSDFVolume(box_o, vs, n, max(vol.trunc, 4 * vs) if vs >= vol.voxel else vol.trunc)
         for fi, T, u in zip(frame_ids, new, use):

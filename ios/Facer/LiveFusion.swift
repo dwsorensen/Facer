@@ -6,6 +6,8 @@
 // Threads: push() is called on the capture data queue, everything else runs on one serial
 // fusion queue. If the GPU falls more than `maxBacklog` frames behind, frames are skipped for
 // the live model (the saved session still has every frame; Rebuild uses them all).
+// After the live model is saved, the detail pass (ModelBuilder.refine) re-registers every saved
+// frame to it and fuses them again on a finer grid; the viewer shows the live model meanwhile.
 
 import AVFoundation
 import CoreGraphics
@@ -32,6 +34,7 @@ final class LiveFusion {
     private var started = false
     private var lostRun = 0
     private var startTime = Date()
+    private var frameIds: [Int] = []     // session frame of each of the engine's poses
 
     /// Build the engine (shaders, ~280 MB of volume) for this calibration ahead of the first
     /// recording. Cheap to call again: it only rebuilds if the calibration changed.
@@ -61,14 +64,16 @@ final class LiveFusion {
         lock.withLock { skipped = 0 }
         queue.async {
             self.started = false
+            self.frameIds = []
             self.lostRun = 0
             self.startTime = Date()
             self.engine?.setMaxDepth(maxDepth)
         }
     }
 
-    /// One depth frame (DepthFloat32, sensor orientation) with gravity in camera axes.
-    func push(_ map: CVPixelBuffer, gravityCamera: SIMD3<Double>?, display: DepthDisplay) {
+    /// One depth frame (DepthFloat32, sensor orientation) with gravity in camera axes; `frame`:
+    /// its index in the saved session.
+    func push(_ map: CVPixelBuffer, frame: Int, gravityCamera: SIMD3<Double>?, display: DepthDisplay) {
         let ok = lock.withLock { () -> Bool in
             if backlog >= maxBacklog { skipped += 1; return false }
             backlog += 1
@@ -85,9 +90,10 @@ final class LiveFusion {
                 guard (try? eng.begin(depth: depth, gravityCamera: gravityCamera)) != nil else { return }
                 self.started = true
             } else {
-                tracking = eng.add(depth: depth).ok
+                tracking = eng.add(depth: depth, gap: frame - (self.frameIds.last ?? frame - 1)).ok
                 self.lostRun = tracking ? 0 : self.lostRun + 1
             }
+            self.frameIds.append(frame)
             // draw only when caught up: the view can lag, the fusion shouldn't
             let behind = self.lock.withLock { self.backlog > 1 }
             guard !behind, let onFrame = self.onFrame else { return }
@@ -110,7 +116,18 @@ final class LiveFusion {
             }
             let stats = ModelBuilder.stats(eng, seconds: Date().timeIntervalSince(self.startTime), live: true)
             if skippedNow > 0 { NSLog("live fusion skipped %d frames (GPU behind)", skippedNow) }
-            completion(Result { _ = try ModelBuilder.finish(eng, stats: stats, settings: settings, scan: scan) })
+            let r = Result { _ = try ModelBuilder.finish(eng, stats: stats, settings: settings, scan: scan) }
+            // the live model is there: the viewer can open it while the detail pass runs
+            guard case .success = r, AppSettings.detailVoxelMM > 0 else { completion(r); return }
+            PendingModels.refining.begin(scan)
+            PendingModels.shared.end(scan)
+            defer { PendingModels.refining.end(scan) }
+            do {
+                _ = try ModelBuilder.refine(eng, frameIds: self.frameIds, scan: scan, settings: settings, stats: stats)
+            } catch {
+                NSLog("detail pass failed, keeping the live model: %@", "\(error)")
+            }
+            completion(r)
         }
     }
 

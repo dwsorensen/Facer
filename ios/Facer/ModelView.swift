@@ -8,7 +8,7 @@ import SwiftUI
 
 @MainActor
 final class ModelEditor: ObservableObject {
-    enum Phase: Equatable { case loading, finishing, fusing, meshing, done, failed(String) }
+    enum Phase: Equatable { case loading, finishing, fusing, refining, meshing, done, failed(String) }
     @Published var phase = Phase.loading
     @Published var done = 0
     @Published var total = 0
@@ -20,6 +20,8 @@ final class ModelEditor: ObservableObject {
     @Published var shareURL: URL?
     @Published private(set) var settings = AppSettings.mesh
     @Published var remeshing = false
+    /// The live model is shown; its detail pass is still running (PendingModels.refining).
+    @Published var refiningLive = false
     @Published var editError: String?
 
     let scan: URL
@@ -42,6 +44,17 @@ final class ModelEditor: ObservableObject {
                 show(m, i)
                 settings = i.settings ?? .python
                 phase = .done
+                if PendingModels.refining.isPending(scan) {
+                    refiningLive = true
+                    await PendingModels.refining.wait(scan)
+                    refiningLive = false
+                    guard !Task.isCancelled else { return }
+                    volume = nil      // the stored volume is now the fine one
+                    if let (m, i) = await Task.detached(priority: .userInitiated, operation: { ModelStore.load(scan) }).value {
+                        show(m, i)
+                        settings = i.settings ?? settings
+                    }
+                }
             } else {
                 rebuild()
             }
@@ -64,13 +77,19 @@ final class ModelEditor: ObservableObject {
         let scan = self.scan, s = settings
         task = Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) { () -> Result<(FusedMesh, ModelInfo, FusedVolume), Error> in
-                Result { try ModelBuilder.rebuild(scan, settings: s) { d, t, l, fit in
+                Result { try ModelBuilder.rebuild(scan, settings: s, progress: { d, t, l, fit in
                     Task { @MainActor in
                         guard let self else { return }
                         self.done = d; self.total = t; self.lost = l; self.fitMM = fit
                         if d == t { self.phase = .meshing }
                     }
-                } }
+                }, refining: { d, t in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.done = d; self.total = t
+                        self.phase = d >= t ? .meshing : .refining
+                    }
+                }) }
             }.value
             guard let self, !Task.isCancelled else { return }
             switch result {
@@ -153,7 +172,13 @@ struct ModelView: View {
                         .padding(.bottom, adjusting ? 230 : 0)
                         .animation(.spring(response: 0.35, dampingFraction: 0.9), value: adjusting)
                         .overlay(alignment: .top) {
-                            if editor.remeshing {
+                            if editor.refiningLive {
+                                Label("Refining detail…", systemImage: "sparkles")
+                                    .font(.footnote.weight(.semibold))
+                                    .padding(.horizontal, 12).padding(.vertical, 7)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .padding(.top, 64)
+                            } else if editor.remeshing {
                                 ProgressView().tint(.white).padding(10).background(.ultraThinMaterial, in: Circle()).padding(.top, 64)
                             }
                         }
@@ -243,7 +268,8 @@ struct ModelView: View {
         let size = String(format: "%.0f × %.0f × %.0f mm", i.sizeMM[0], i.sizeMM[1], i.sizeMM[2])
         let tri = i.triangles >= 1000 ? "\(i.triangles / 1000)k" : "\(i.triangles)"
         return "\(size)\n\(tri) triangles · \(Int(i.holeFilledPercent.rounded()))% filled in\n"
-            + "\(i.frames) frames · \(i.lostFrames) lost · fit \(String(format: "%.1f", i.medianFitMM)) mm"
+            + "\(i.frames) frames · \(i.lostFrames) lost · fit \(String(format: "%.1f", i.medianFitMM)) mm\n"
+            + (i.detailVoxelMM.map { String(format: "%.2f mm grid", $0) } ?? "1.5 mm grid (live)")
     }
 
     private var progress: some View {
@@ -251,12 +277,12 @@ struct ModelView: View {
             ZStack {
                 Circle().stroke(Color.white.opacity(0.12), lineWidth: 6)
                 Circle()
-                    .trim(from: 0, to: editor.phase == .fusing ? editor.fraction : 1)
+                    .trim(from: 0, to: busy ? editor.fraction : 1)
                     .stroke(Color.white, style: StrokeStyle(lineWidth: 6, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                    .opacity(editor.phase == .fusing ? 1 : 0)
+                    .opacity(busy ? 1 : 0)
                     .animation(.linear(duration: 0.15), value: editor.fraction)
-                if editor.phase == .fusing {
+                if busy {
                     Text("\(Int(editor.fraction * 100))")
                         .font(.system(size: 34, weight: .semibold, design: .rounded).monospacedDigit())
                 } else {
@@ -270,8 +296,11 @@ struct ModelView: View {
         }
     }
 
+    private var busy: Bool { editor.phase == .fusing || editor.phase == .refining }
+
     private var phaseText: String {
         switch editor.phase {
+        case .refining: return "Refining detail"
         case .finishing: return "Finishing model"
         case .meshing: return "Building surface"
         case .fusing: return editor.total > 0 ? "Fusing \(editor.done) of \(editor.total)" : "Starting"
@@ -319,6 +348,16 @@ struct AdjustSheet: View {
                     slider("Filled areas", intBinding(\.fillSmooth), 0...60, 1, s.fillSmooth == 0 ? "Off" : "\(s.fillSmooth)",
                            note: "Extra smoothing on parts the camera never saw.")
                 }
+                DisclosureGroup("Advanced") {
+                    VStack(alignment: .leading, spacing: 14) {
+                        slider("Thin bits", $s.thinMM, 0...4, 0.25, s.thinMM == 0 ? "Off" : String(format: "%g mm", s.thinMM),
+                               note: "Removes flaps and strands thinner than twice this (hood edges, stray hair).")
+                        DetailGridSetting()
+                    }
+                    .padding(.top, 10)
+                }
+                .font(.subheadline.weight(.semibold))
+                .tint(.white)
                 Button("Reset") { s = MeshSettings() }
                     .font(.subheadline)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -411,5 +450,25 @@ struct ModelSceneView: UIViewRepresentable {
             ms.update(mesh: mesh)          // camera stays put
         }
         if ms.coverage != coverage { ms.coverage = coverage }
+    }
+}
+
+/// The detail pass's grid (AppSettings.detailVoxelMM). Takes effect on the next scan or Rebuild.
+struct DetailGridSetting: View {
+    @AppStorage(AppSettings.detailKey) private var mm = 0.75
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Detail grid").font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(mm <= 0 ? "Off" : String(format: "%.2f mm", mm))
+                    .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Slider(value: Binding(get: { mm <= 0 ? 1.5 : mm }, set: { mm = $0 >= 1.5 ? 0 : $0 }), in: 0.5...1.5, step: 0.05)
+                .tint(.white)
+            Text("After a scan, every frame is aligned again and fused on this grid. Finer shows more detail and needs more memory; if the phone is short, a coarser grid is used. Off (right end): keep the live 1.5 mm model. Applies to new scans and Rebuild.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
     }
 }

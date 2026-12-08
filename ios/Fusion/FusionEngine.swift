@@ -117,6 +117,7 @@ final class FusionEngine {
     private var trackPivot = SIMD3<Double>(0, 0, 0)
     private var tPrev = matrix_identity_double4x4
     private var velocity = matrix_identity_double4x4
+    private var lostRun = 0               // consecutive lost frames (loosens the gate)
 
     init(intrinsics: FusionIntrinsics, remap: [Int32], params: FusionParams = FusionParams(), device: MTLDevice? = nil) throws {
         guard let dev = device ?? MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { throw FusionError.noMetal }
@@ -170,6 +171,7 @@ final class FusionEngine {
             }
         }
         poses = []; infos = []
+        lostRun = 0
         velocity = matrix_identity_double4x4
         tPrev = matrix_identity_double4x4
     }
@@ -465,9 +467,10 @@ final class FusionEngine {
         infos.append(FrameInfo(ok: true, pairs: 0, rmsMetres: 0))
     }
 
-    /// Track and fuse one more frame. Returns what the tracker found.
+    /// Track and fuse one more frame. Returns what the tracker found. `gap`: session frames
+    /// since the previous one given here (more than 1 when the live view skipped some).
     @discardableResult
-    func add(depth raw: [Float]) -> FrameInfo {
+    func add(depth raw: [Float], gap: Int = 1) -> FrameInfo {
         let tPred = velocity * tPrev
         run { cb in
             encodePrepare(cb, raw: raw)
@@ -477,7 +480,10 @@ final class FusionEngine {
         trackPivot = pivot
         roi = .zero
         var (T, info) = icp(from: tPred, modelPose: tPrev, distThr: params.distThr)
-        if info.ok && !plausible(T, tPred, pivot) { info.ok = false }
+        // the gate widens with the frame gap and with every frame lost in a row: after a loss
+        // the prediction is the held pose, and the camera has kept moving
+        if info.ok && !plausible(T, tPred, pivot, slack: Double(min(max(gap, 1) + lostRun, 4))) { info.ok = false }
+        lostRun = info.ok ? 0 : lostRun + 1
         if !info.ok {
             // lost: hold the last good pose (the extrapolation runs away) and don't fuse; the
             // next frame is tracked from there, so tracking re-locks when the view comes back
@@ -494,11 +500,12 @@ final class FusionEngine {
     }
 
     /// pipeline.py plausible(): is T close enough to the prediction P (both world <- camera)?
-    func plausible(_ T: simd_double4x4, _ P: simd_double4x4, _ c: SIMD3<Double>) -> Bool {
+    func plausible(_ T: simd_double4x4, _ P: simd_double4x4, _ c: SIMD3<Double>, slack: Double = 1) -> Bool {
         let a = T.inverse * SIMD4(c, 1), b = P.inverse * SIMD4(c, 1)
         let D = FusionMath.rotation(T).transpose * FusionMath.rotation(P)
         let ang = acos(min(max((D[0][0] + D[1][1] + D[2][2] - 1) / 2, -1), 1)) * 180 / .pi
-        return simd_length(SIMD3(a.x - b.x, a.y - b.y, a.z - b.z)) <= params.gateMove && ang <= params.gateRotDeg
+        return simd_length(SIMD3(a.x - b.x, a.y - b.y, a.z - b.z)) <= params.gateMove * slack
+            && ang <= min(params.gateRotDeg * slack, 180)
     }
 }
 

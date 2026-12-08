@@ -3,6 +3,7 @@
 // the user edits it, or rebuilt from the saved frames.
 
 import Foundation
+import os
 import ImageIO
 import SceneKit
 import UniformTypeIdentifiers
@@ -19,12 +20,20 @@ struct ModelInfo: Codable {
     var cutHeight: Double
     var settings: MeshSettings?       // nil: built before settings existed (= the defaults then)
     var live: Bool?                   // fused while recording (some frames may have been skipped)
+    var detailVoxelMM: Double?        // grid of the detail pass (DetailPass); nil: the live 1.5 mm volume
 }
 
 /// App-wide settings shared by the capture, fusion and editor.
 enum AppSettings {
     static let maxDepthKey = "maxDepthCM"
     static let meshKey = "meshSettings"
+    static let detailKey = "detailVoxelMM"
+
+    /// Grid of the detail pass after a scan, mm (0 = off: keep the live 1.5 mm model).
+    static var detailVoxelMM: Double {
+        let v = UserDefaults.standard.object(forKey: detailKey) as? Double ?? 0.75
+        return v <= 0 || v >= 1.5 ? 0 : max(v, 0.5)
+    }
 
     /// "Exclude beyond", metres.
     static var maxDepth: Double {
@@ -109,6 +118,8 @@ enum ModelStore {
 /// for them instead of starting a rebuild.
 final class PendingModels {
     static let shared = PendingModels()
+    /// Scans whose live model is saved and whose detail pass is still running.
+    static let refining = PendingModels()
     private let lock = NSLock()
     private var pending = Set<URL>()
     private var waiters: [URL: [CheckedContinuation<Void, Never>]] = [:]
@@ -159,9 +170,11 @@ enum ModelBuilder {
     }
 
     /// Mesh a finished volume and save everything (volume too, for later edits).
-    static func finish(_ vol: FusedVolume, stats: Stats, settings: MeshSettings, scan: URL) throws -> (FusedMesh, ModelInfo) {
+    static func finish(_ vol: FusedVolume, stats: Stats, settings: MeshSettings, scan: URL,
+                       detailVoxelMM: Double? = nil) throws -> (FusedMesh, ModelInfo) {
         guard let mesh = vol.extractMesh(settings) else { throw FusionError.message("No surface found: was a head in view?") }
-        let info = info(mesh, stats, settings)
+        var info = info(mesh, stats, settings)
+        info.detailVoxelMM = detailVoxelMM
         try ModelStore.saveVolume(vol, scan: scan)
         try ModelStore.save(mesh, info, scan: scan)
         return (mesh, info)
@@ -173,14 +186,61 @@ enum ModelBuilder {
         var i = info(mesh, Stats(frames: previous.frames, lost: previous.lostFrames, fitMM: previous.medianFitMM,
                                  seconds: previous.seconds, live: previous.live ?? false), settings)
         i.seconds = previous.seconds
+        i.detailVoxelMM = previous.detailVoxelMM
         try ModelStore.save(mesh, i, scan: scan)
         return (mesh, i)
     }
 
     struct Cancelled: Error, CustomStringConvertible { var description: String { "Cancelled." } }
 
+    /// Memory the detail pass may use: about half of what the app could still allocate.
+    static var memoryBudget: Int? {
+        #if os(iOS)
+        let a = os_proc_available_memory()
+        return a > 0 ? Int(Double(a) * 0.5) : nil
+        #else
+        return nil
+        #endif
+    }
+
+    /// The detail pass (DetailPass) on a finished coarse volume, then mesh and save. `frameIds`:
+    /// the session frame of each of the engine's poses. Session frames the engine never saw
+    /// (skipped while the GPU was behind) start from the nearest tracked one. Returns nil when
+    /// the detail pass is off; throws if it fails (the coarse model then stands).
+    static func refine(_ eng: FusionEngine, frameIds: [Int], scan: URL, settings: MeshSettings, stats: Stats,
+                       cancelled: @escaping () -> Bool = { false },
+                       progress: @escaping (Int, Int) -> Void = { _, _ in }) throws -> (FusedMesh, ModelInfo, FusedVolume)? {
+        let mm = AppSettings.detailVoxelMM
+        guard mm > 0, eng.poses.count == frameIds.count, !frameIds.isEmpty else { return nil }
+        // the session is complete once session.json is written (SessionWriter.finish)
+        let meta = scan.appendingPathComponent("session.json")
+        for _ in 0..<600 where !FileManager.default.fileExists(atPath: meta.path) {
+            if cancelled() { throw Cancelled() }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        let s = try FusionSession(root: scan)
+        guard let (poses, ok) = DetailPass.sessionPoses(count: s.frames.count, frameIds: frameIds, poses: eng.poses,
+                                                        tracked: eng.infos.map(\.ok)) else { return nil }
+        let t0 = Date()
+        let (fine, st) = try DetailPass.run(session: s, coarse: eng, frames: Array(0..<s.frames.count), poses: poses, ok: ok,
+                                            voxel: mm / 1000, depthBelowCrown: max(settings.neckCutCM / 100 + 0.04, 0.30),
+                                            memoryBudget: memoryBudget, maxDepth: eng.params.zMax,
+                                            cancelled: cancelled, progress: progress)
+        NSLog("detail pass: %d x %d x %d at %.2f mm, fit %.2f mm, %d/%d frames, %.1f s", st.dims.x, st.dims.y, st.dims.z,
+              st.voxel * 1000, st.medianFitMM, st.used, st.frames, st.seconds)
+        var info2 = stats
+        info2.fitMM = st.medianFitMM
+        info2.seconds = stats.seconds + Date().timeIntervalSince(t0)
+        info2.frames = s.frames.count
+        info2.lost = st.frames - st.used
+        let (m, info) = try finish(fine, stats: info2, settings: settings, scan: scan, detailVoxelMM: st.voxel * 1000)
+        return (m, info, fine)
+    }
+
     /// Fuse every saved frame again (off the main thread). progress(done, total, lost, fit mm).
-    static func rebuild(_ scan: URL, settings: MeshSettings, progress: @escaping (Int, Int, Int, Double) -> Void) throws -> (FusedMesh, ModelInfo, FusedVolume) {
+    /// progress(done, total, lost, fit mm) while fusing; refining(done, total) during the detail pass.
+    static func rebuild(_ scan: URL, settings: MeshSettings, progress: @escaping (Int, Int, Int, Double) -> Void,
+                        refining: @escaping (Int, Int) -> Void = { _, _ in }) throws -> (FusedMesh, ModelInfo, FusedVolume) {
         let t0 = Date()
         let s = try FusionSession(root: scan)
         var p = FusionParams()
@@ -198,7 +258,20 @@ enum ModelBuilder {
             }
             if i % 3 == 0 || i == n - 1 { progress(i + 1, n, lost, (eng.infos.last?.rmsMetres ?? 0) * 1e3) }
         }
-        let (m, info) = try finish(eng, stats: stats(eng, seconds: Date().timeIntervalSince(t0), live: false), settings: settings, scan: scan)
+        let st = stats(eng, seconds: Date().timeIntervalSince(t0), live: false)
+        do {
+            if let r = try refine(eng, frameIds: Array(0..<n), scan: scan, settings: settings, stats: st,
+                                  cancelled: { Task.isCancelled }, progress: refining) {
+                return r
+            }
+        } catch is Cancelled {
+            throw Cancelled()
+        } catch is ModelCancelled {
+            throw Cancelled()
+        } catch {
+            NSLog("detail pass failed, keeping the 1.5 mm model: %@", "\(error)")
+        }
+        let (m, info) = try finish(eng, stats: st, settings: settings, scan: scan)
         return (m, info, eng)
     }
 }

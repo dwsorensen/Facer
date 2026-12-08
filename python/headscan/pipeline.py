@@ -63,13 +63,13 @@ class Result:
     seconds: float = 0.0
 
 
-def plausible(T, T_pred, pivot, p: Params) -> bool:
+def plausible(T, T_pred, pivot, p: Params, slack=1.0) -> bool:
     """Whether a tracked pose is close enough to the constant-velocity prediction (see Params)."""
     a = np.linalg.solve(T, np.r_[pivot, 1.0])[:3]
     b = np.linalg.solve(T_pred, np.r_[pivot, 1.0])[:3]
     D = T[:3, :3].T @ T_pred[:3, :3]
     ang = np.degrees(np.arccos(np.clip((np.trace(D) - 1) / 2, -1, 1)))
-    return np.linalg.norm(a - b) <= p.gate_move and ang <= p.gate_rot_deg
+    return np.linalg.norm(a - b) <= p.gate_move * slack and ang <= min(p.gate_rot_deg * slack, 180)
 
 
 def gravity_aligned_frame(g_cam):
@@ -155,6 +155,7 @@ def reconstruct(sess: Session, p: Params | None = None, progress=None) -> Result
     infos = [dict(ok=True, n=0)]
     T_prev = T_wc0
     vel = np.eye(4)
+    lost_run = 0
     R_att_prev = sess.attitude_camera(ids[0])
     for count, fi in enumerate(ids[1:], 1):
         d, fuse = prepare_depth(sess.read_depth(fi), p)
@@ -171,8 +172,12 @@ def reconstruct(sess: Session, p: Params | None = None, progress=None) -> Result
         T, info = track(meas, model, intrs, T_pred, T_prev, iters=p.iters, dist_thr=p.dist_thr,
                         R_prior=R_prior, sigma_prior_rad=np.radians(p.sigma_imu_deg) if R_prior is not None else None,
                         pivot=pivot)
-        if info.get("ok") and not plausible(T, T_pred, pivot, p):
+        # the gate widens with the frame gap and with each frame lost in a row (after a loss the
+        # prediction is the held pose while the camera kept moving), up to 4x
+        slack = min(p.frame_step + lost_run, 4)
+        if info.get("ok") and not plausible(T, T_pred, pivot, p, slack):
             info = dict(info, ok=False, gated=True)
+        lost_run = 0 if info.get("ok") else lost_run + 1
         if not info.get("ok"):
             # lost: hold the last good pose (not the extrapolation, which runs away) and don't
             # fuse; the next frame is tracked from there, so it re-locks when the view returns

@@ -16,13 +16,39 @@ enum DetailPass {
         var medianFitMM: Double
         var seconds: Double
         var dims: SIMD3<Int32>
+        var voxel: Double          // what was used (the memory gate may have coarsened it)
     }
 
-    /// Bytes the fine volume needs (tsdf + weight) and, roughly, meshing on top of it.
-    static func memoryEstimate(size: SIMD3<Double>, voxel: Double) -> (volume: Int, meshing: Int) {
+    /// Bytes at peak for a fine volume of this size: tsdf + weight (8 per voxel) while fusing,
+    /// plus three float fields while meshing (12 per voxel), plus ~64 MB of frame buffers.
+    static func peakBytes(size: SIMD3<Double>, voxel: Double) -> Int {
         let n = (size / voxel).rounded(.up)
-        let nv = Int(n.x * n.y * n.z)
-        return (nv * 8, nv * 12)
+        return Int(n.x * n.y * n.z) * 20 + 64 << 20
+    }
+
+    /// The finest voxel >= `requested` whose peak fits in `budget` bytes (steps of 5%).
+    static func fitVoxel(requested: Double, size: SIMD3<Double>, budget: Int?) -> Double {
+        guard let budget else { return requested }
+        var v = requested
+        while peakBytes(size: size, voxel: v) > budget && v < 0.01 { v *= 1.05 }
+        return v
+    }
+
+    /// Starting poses for all `count` session frames from a first pass that saw only `frameIds`
+    /// (poses[i], tracked[i] for frame frameIds[i]): each frame takes the nearest tracked frame's
+    /// pose (the earlier one on a tie); frames more than `maxGap` from any are left out (ok false).
+    static func sessionPoses(count: Int, frameIds: [Int], poses: [simd_double4x4], tracked: [Bool],
+                             maxGap: Int = 3) -> (poses: [simd_double4x4], ok: [Bool])? {
+        let t = frameIds.indices.filter { tracked[$0] }.sorted { frameIds[$0] < frameIds[$1] }
+        guard !t.isEmpty else { return nil }
+        var P: [simd_double4x4] = [], ok: [Bool] = []
+        var j = 0
+        for f in 0..<count {
+            while j + 1 < t.count && abs(frameIds[t[j + 1]] - f) < abs(frameIds[t[j]] - f) { j += 1 }
+            P.append(poses[t[j]])
+            ok.append(abs(frameIds[t[j]] - f) <= maxGap)
+        }
+        return (P, ok)
     }
 
     /// Head centre (refine.head_centre) and the box around the person (refine.fine_box).
@@ -60,12 +86,21 @@ enum DetailPass {
     /// Runs on the calling thread. `poses[i]`: the first pass's pose of session frame `frames[i]`;
     /// `ok[i]`: whether the first pass tracked it (lost frames are left out).
     /// progress(done, total). Returns the fine volume (a FusionEngine placed on the box).
+    /// `depthBelowCrown`: how far down the person the fine box reaches (the neck cut plus a
+    /// margin; the editor's base can go lower, the mesh then ends at the box). `memoryBudget`:
+    /// bytes the pass may use at peak (nil: no limit); the voxel grows until it fits, and the
+    /// pass throws if that would be no finer than the coarse volume.
     static func run(session s: FusionSession, coarse: FusionEngine, frames: [Int], poses: [simd_double4x4], ok: [Bool],
-                    voxel: Double, passes: Int = 2, maxDepth: Double? = nil, roiRadius: Double = 0.15,
+                    voxel requested: Double, depthBelowCrown: Double = 0.46, memoryBudget: Int? = nil,
+                    passes: Int = 2, maxDepth: Double? = nil, roiRadius: Double = 0.15,
                     cancelled: () -> Bool = { false },
                     progress: (Int, Int) -> Void = { _, _ in }) throws -> (FusionEngine, Stats) {
         let t0 = Date()
-        guard let box = headAndBox(coarse) else { throw FusionError.message("No head found for the detail pass.") }
+        guard let box = headAndBox(coarse, depthBelowCrown: depthBelowCrown) else {
+            throw FusionError.message("No head found for the detail pass.")
+        }
+        let voxel = fitVoxel(requested: requested, size: box.size, budget: memoryBudget)
+        guard voxel < coarse.voxel * 0.95 else { throw FusionError.message("Not enough memory for a finer grid.") }
         var p = coarse.params
         p.voxel = voxel
         p.volumeSize = (box.size / voxel).rounded(.up) * voxel   // refine.py: ceil(size / voxel)
@@ -113,7 +148,7 @@ enum DetailPass {
             fit = FusionMath.median(finite) * 1e3
             cur = aligned
         }
-        return (fine, Stats(frames: frames.count, used: used, medianFitMM: fit, seconds: Date().timeIntervalSince(t0), dims: fine.dims))
+        return (fine, Stats(frames: frames.count, used: used, medianFitMM: fit, seconds: Date().timeIntervalSince(t0), dims: fine.dims, voxel: voxel))
     }
 }
 
