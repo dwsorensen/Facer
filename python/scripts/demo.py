@@ -41,14 +41,12 @@ VARIANTS = {
     "imu": ({}, {}, dict(use_imu=True), "baseline plus the gyro as a rotation prior"),
     "nearest": ({}, {}, dict(subpix=False, angle_weight=False),
                 "baseline fused the old way: nearest depth pixel, equal weights"),
-    "subpix_only": ({}, {}, dict(angle_weight=False), "bilinear depth, equal weights"),
-    "angle_only": ({}, {}, dict(subpix=False), "nearest depth, angle/distance weights"),
 }
 
 
 def run(variant, data_dir, out_root, force=False):
     s_over, t_over, p_over, desc = VARIANTS[variant]
-    sess_dir = os.path.join(data_dir, "synth_" + ("baseline" if variant in ("imu", "nearest", "subpix_only", "angle_only") else variant))
+    sess_dir = os.path.join(data_dir, "synth_" + ("baseline" if variant in ("imu", "nearest") else variant))
     if force or not os.path.exists(os.path.join(sess_dir, "session.json")):
         print(f"[{variant}] generating synthetic scan -> {sess_dir}")
         generate(sess_dir, sensor=SensorModel(**s_over), cache_dir=data_dir, **t_over)
