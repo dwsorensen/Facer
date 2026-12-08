@@ -3,16 +3,13 @@
 //
 //   * distance:  spoken "closer" / "back" when the face is out of the 25–45 cm band,
 //                a warning buzz when depth disappears entirely
-//   * pace:      a light haptic tick every 10 degrees of progress (orbit mode) or every
-//                second (swivel mode, as a metronome for the person turning)
+//   * pace:      a light haptic tick every 10 degrees of progress
 //   * speed:     "slower" when turning about the vertical faster than ~35 degrees per second
 //   * progress:  "quarter", "halfway", "three quarters", then the instruction for the
 //                second, higher loop, then "done"
 //
-// Orbit mode: the operator walks around a seated subject, phone in portrait, screen to the
-// subject. Progress comes from the phone's net rotation about the vertical (gyro).
-// Swivel mode: phone on a tripod, subject turns slowly on a swivel chair; the phone does not
-// move, so progress is timed (one turn per `swivelSecondsPerTurn`).
+// The operator walks around a seated subject, phone in portrait, screen to the subject.
+// Progress comes from the phone's net rotation about the vertical (gyro).
 //
 // UNTESTED: thresholds are first guesses; tune them on the device.
 
@@ -21,18 +18,11 @@ import UIKit
 import simd
 
 final class ScanGuide {
-    enum Mode: String, CaseIterable, Identifiable {
-        case orbit, swivel
-        var id: String { rawValue }
-    }
-
     var nearLimit: Float = 0.25
     var farLimit: Float = 0.45
     var maxDegreesPerSecond = 35.0
-    var swivelSecondsPerTurn = 24.0
     var loops = 2
 
-    private var mode: Mode = .orbit
     private var active = false
     private let speech = AVSpeechSynthesizer()
     private let tick = UIImpactFeedbackGenerator(style: .light)
@@ -43,7 +33,6 @@ final class ScanGuide {
     /// Degrees of the scan done so far (read on the capture queue).
     private(set) var progressDegrees = 0.0
     private var lastTickDegrees = 0.0
-    private var lastTickTime = 0.0
     private var announced = Set<Int>()
 
     init() {
@@ -54,17 +43,14 @@ final class ScanGuide {
 
     func isInRange(_ d: Float) -> Bool { d.isFinite && d >= nearLimit && d <= farLimit }
 
-    func begin(mode: Mode) {
-        self.mode = mode
+    func begin() {
         active = true
         startTime = nil
         yawStart = nil
-        lastTickTime = 0
         progressDegrees = 0
         lastTickDegrees = 0
         announced = []
-        say(mode == .orbit ? "Recording. Walk slowly around, keep the face in the middle."
-                           : "Recording. Turn slowly with the ticks.", key: "start", every: 0)
+        say("Recording. Move slowly around the head.", key: "start", every: 0)
     }
 
     func finished() {
@@ -87,29 +73,18 @@ final class ScanGuide {
             say("Closer", key: "far", every: 2, time: time)
         }
 
-        switch mode {
-        case .orbit:
-            guard let m = motion else { return }
-            // Progress = net rotation about the vertical since the start, from the gyro projected
-            // on gravity (MotionRecorder.yawDegrees). Walking once around the head turns the
-            // phone 360 degrees. Hand wobble back and forth cancels instead of adding up.
-            if yawStart == nil { yawStart = m.yawDegrees }
-            progressDegrees = abs(m.yawDegrees - (yawStart ?? m.yawDegrees))
-            if abs(m.yawRate) > maxDegreesPerSecond { say("Slower", key: "fast", every: 2.5, time: time) }
-            if progressDegrees - lastTickDegrees >= 10 {
-                lastTickDegrees = progressDegrees
-                haptic()
-            }
-            announce(progress: progressDegrees / 360.0, time: time)
-        case .swivel:
-            let elapsed = time - (startTime ?? time)
-            progressDegrees = elapsed / swivelSecondsPerTurn * 360
-            if time - lastTickTime >= 1.0 {
-                lastTickTime = time
-                haptic()
-            }
-            announce(progress: elapsed / swivelSecondsPerTurn, time: time)
+        guard let m = motion else { return }
+        // Progress = net rotation about the vertical since the start, from the gyro projected
+        // on gravity (MotionRecorder.yawDegrees). Going once around the head turns the phone
+        // 360 degrees. Hand wobble back and forth cancels instead of adding up.
+        if yawStart == nil { yawStart = m.yawDegrees }
+        progressDegrees = abs(m.yawDegrees - (yawStart ?? m.yawDegrees))
+        if abs(m.yawRate) > maxDegreesPerSecond { say("Slower", key: "fast", every: 2.5, time: time) }
+        if progressDegrees - lastTickDegrees >= 10 {
+            lastTickDegrees = progressDegrees
+            haptic()
         }
+        announce(progress: progressDegrees / 360.0, time: time)
     }
 
     /// progress in turns (1.0 = one full loop)
@@ -125,9 +100,7 @@ final class ScanGuide {
         default:
             DispatchQueue.main.async { self.warn.notificationOccurred(.success) }
             if loop < loops {
-                say(mode == .orbit
-                    ? "Loop done. Now hold the phone higher, tilt it down at the top of the head, and go around again."
-                    : "Loop done. Raise the phone above eye level, tilt it down, and turn once more.",
+                say("Loop done. Now hold the phone higher, tilt it down at the top of the head, and go around again.",
                     key: "loop\(loop)", every: 0, time: time)
             } else {
                 say("All done. You can stop.", key: "done", every: 0, time: time)

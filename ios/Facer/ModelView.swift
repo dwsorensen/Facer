@@ -1,90 +1,70 @@
-// "3D model": fuses every frame of a saved scan on the phone's GPU (ios/Fusion, the Metal port
-// of the Python pipeline), shows the closed mesh, and shares it as an STL ready for a slicer.
-// The result is kept in the scan folder (model/), so it opens instantly next time.
+// The 3D model viewer and editor. A model normally arrives finished from the live fusion; older
+// scans (or "Rebuild") fuse every saved frame on the GPU. "Adjust" re-meshes the stored volume
+// with another neck cut or smoothing, and saves; the last settings used become the default for
+// new scans.
 
 import SceneKit
 import SwiftUI
 
-struct ModelInfo: Codable {
-    var triangles: Int
-    var sizeMM: [Double]              // x, y, z in the print frame (z up)
-    var holeFilledPercent: Double
-    var seconds: Double
-    var frames: Int
-    var lostFrames: Int
-    var medianFitMM: Double           // median ICP residual over tracked frames
-    var up: [Double]
-    var cutHeight: Double
-}
-
-enum ModelStore {
-    static func folder(_ scan: URL) -> URL { scan.appendingPathComponent("model") }
-    static func stl(_ scan: URL) -> URL { folder(scan).appendingPathComponent("head.stl") }
-    static func exists(_ scan: URL) -> Bool { FileManager.default.fileExists(atPath: stl(scan).path) }
-
-    static func load(_ scan: URL) -> (FusedMesh, ModelInfo)? {
-        let dir = folder(scan)
-        guard let j = try? Data(contentsOf: dir.appendingPathComponent("info.json")),
-              let info = try? JSONDecoder().decode(ModelInfo.self, from: j), info.up.count == 3,
-              let ply = try? Data(contentsOf: dir.appendingPathComponent("head.ply")),
-              let mesh = FusedMesh(ply: ply, cutHeight: info.cutHeight, up: SIMD3(info.up[0], info.up[1], info.up[2]))
-        else { return nil }
-        return (mesh, info)
-    }
-
-    static func save(_ mesh: FusedMesh, _ info: ModelInfo, scan: URL) throws {
-        let dir = folder(scan)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try mesh.stlData().write(to: dir.appendingPathComponent("head.stl"))
-        try mesh.plyData().write(to: dir.appendingPathComponent("head.ply"))
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try enc.encode(info).write(to: dir.appendingPathComponent("info.json"))
-    }
-
-    /// A copy named after the scan, for the share sheet.
-    static func shareableSTL(_ scan: URL) -> URL? {
-        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("Facer-\(scan.lastPathComponent).stl")
-        try? FileManager.default.removeItem(at: dest)
-        return (try? FileManager.default.copyItem(at: stl(scan), to: dest)) != nil ? dest : nil
-    }
-}
-
 @MainActor
-final class FusionJob: ObservableObject {
-    enum Phase: Equatable { case idle, loading, fusing, meshing, done, failed(String) }
-    @Published var phase = Phase.idle
+final class ModelEditor: ObservableObject {
+    enum Phase: Equatable { case loading, finishing, fusing, meshing, done, failed(String) }
+    @Published var phase = Phase.loading
     @Published var done = 0
     @Published var total = 0
     @Published var lost = 0
     @Published var fitMM = 0.0
-    @Published var mesh: FusedMesh?
+    @Published private(set) var mesh: FusedMesh?
+    @Published private(set) var meshVersion = 0
     @Published var info: ModelInfo?
     @Published var shareURL: URL?
+    @Published private(set) var settings = AppSettings.mesh
+    @Published var remeshing = false
+    @Published var editError: String?
+
+    let scan: URL
+    private var volume: FusedVolume?
     private var task: Task<Void, Never>?
+    private var editTask: Task<Void, Never>?
+
+    init(scan: URL) { self.scan = scan }
 
     var fraction: Double { total > 0 ? Double(done) / Double(total) : 0 }
 
-    func open(_ scan: URL) {
-        phase = .loading
+    func open() {
         task = Task {
+            if PendingModels.shared.isPending(scan) {
+                phase = .finishing
+                await PendingModels.shared.wait(scan)
+            }
+            let scan = self.scan
             if let (m, i) = await Task.detached(priority: .userInitiated, operation: { ModelStore.load(scan) }).value {
-                mesh = m; info = i; phase = .done
-                shareURL = await Task.detached { ModelStore.shareableSTL(scan) }.value
+                show(m, i)
+                settings = i.settings ?? .python
+                phase = .done
             } else {
-                build(scan)
+                rebuild()
             }
         }
     }
 
-    func build(_ scan: URL) {
+    private func show(_ m: FusedMesh, _ i: ModelInfo) {
+        mesh = m
+        info = i
+        meshVersion += 1
+        let scan = self.scan
+        Task { shareURL = await Task.detached { ModelStore.shareableSTL(scan) }.value }
+    }
+
+    /// Fuse every saved frame again.
+    func rebuild() {
         task?.cancel()
-        mesh = nil; info = nil; shareURL = nil
-        done = 0; lost = 0; fitMM = 0
+        done = 0; lost = 0; fitMM = 0; total = 0
         phase = .fusing
+        let scan = self.scan, s = settings
         task = Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<(FusedMesh, ModelInfo), Error> in
-                Result { try FusionJob.run(scan) { d, t, l, fit in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<(FusedMesh, ModelInfo, FusedVolume), Error> in
+                Result { try ModelBuilder.rebuild(scan, settings: s) { d, t, l, fit in
                     Task { @MainActor in
                         guard let self else { return }
                         self.done = d; self.total = t; self.lost = l; self.fitMM = fit
@@ -94,49 +74,54 @@ final class FusionJob: ObservableObject {
             }.value
             guard let self, !Task.isCancelled else { return }
             switch result {
-            case .success(let (m, i)):
-                self.mesh = m; self.info = i; self.phase = .done
-                self.shareURL = await Task.detached { ModelStore.shareableSTL(scan) }.value
+            case .success(let (m, i, v)):
+                self.volume = v
+                self.show(m, i)
+                self.phase = .done
             case .failure(let e):
                 self.phase = .failed("\(e)")
             }
         }
     }
 
-    func cancel() { task?.cancel() }
-
-    struct Cancelled: Error, CustomStringConvertible { var description: String { "Cancelled." } }
-
-    /// Runs off the main thread.
-    nonisolated static func run(_ scan: URL, progress: @escaping (Int, Int, Int, Double) -> Void) throws -> (FusedMesh, ModelInfo) {
-        let t0 = Date()
-        let s = try FusionSession(root: scan)
-        let eng = try FusionEngine(intrinsics: s.intrinsics, remap: s.remap)
-        let n = s.frames.count
-        var lost = 0
-        for i in 0..<n {
-            if Task.isCancelled { throw Cancelled() }
-            let d = try s.readDepth(i)
-            if i == 0 {
-                try eng.begin(depth: d, gravityCamera: s.gravityCamera(0))
-            } else if !eng.add(depth: d).ok {
-                lost += 1
+    /// New settings: re-mesh shortly after the last change (slider drags come in bursts).
+    func apply(_ s: MeshSettings) {
+        guard s != settings else { return }
+        settings = s
+        AppSettings.mesh = s
+        let previous = editTask
+        previous?.cancel()
+        editTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            await previous?.value                // one re-mesh at a time
+            guard let self, !Task.isCancelled, let info = self.info else { return }
+            self.remeshing = true
+            defer { if self.settings == s { self.remeshing = false } }
+            let scan = self.scan
+            if self.volume == nil {
+                self.volume = await Task.detached(priority: .userInitiated) { () -> FusedVolume? in
+                    guard let d = try? Data(contentsOf: ModelStore.volume(scan)) else { return nil }
+                    return try? StoredVolume(data: d)
+                }.value
             }
-            if i % 3 == 0 || i == n - 1 { progress(i + 1, n, lost, (eng.infos.last?.rmsMetres ?? 0) * 1e3) }
+            guard let vol = self.volume else {
+                // built before volumes were kept: fuse the frames again with the new settings
+                self.remeshing = false
+                self.rebuild()
+                return
+            }
+            let r = await Task.detached(priority: .userInitiated) {
+                Result { try ModelBuilder.remesh(vol, settings: s, scan: scan, previous: info) }
+            }.value
+            guard !Task.isCancelled, self.settings == s else { return }
+            switch r {
+            case .success(let (m, i)): self.show(m, i)
+            case .failure(let e): self.editError = "\(e)"
+            }
         }
-        guard let mesh = eng.extractMesh() else { throw FusionError.message("No surface found: was a head 15–80 cm away?") }
-        let pv = mesh.printFrameVertices()
-        var lo = SIMD3<Float>(repeating: .infinity), hi = SIMD3<Float>(repeating: -.infinity)
-        for p in pv { lo = simd_min(lo, p); hi = simd_max(hi, p) }
-        let fits = eng.infos.dropFirst().filter(\.ok).map { $0.rmsMetres * 1e3 }.sorted()
-        let info = ModelInfo(triangles: mesh.faces.count, sizeMM: [Double(hi.x - lo.x), Double(hi.y - lo.y), Double(hi.z - lo.z)],
-                             holeFilledPercent: Double(mesh.confidence.filter { $0 < 0.5 }.count) / Double(max(mesh.confidence.count, 1)) * 100,
-                             seconds: Date().timeIntervalSince(t0), frames: n, lostFrames: lost,
-                             medianFitMM: fits.isEmpty ? 0 : fits[fits.count / 2],
-                             up: [mesh.up.x, mesh.up.y, mesh.up.z], cutHeight: mesh.cutHeight)
-        try ModelStore.save(mesh, info, scan: scan)
-        return (mesh, info)
     }
+
+    func cancel() { task?.cancel() }
 }
 
 struct ModelItem: Identifiable {
@@ -147,120 +132,253 @@ struct ModelItem: Identifiable {
 struct ModelView: View {
     let scan: URL
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var job = FusionJob()
-    @State private var showCoverage = false
+    @StateObject private var editor: ModelEditor
+    @State private var coverage = false
+    @State private var adjusting = false
+
+    init(scan: URL) {
+        self.scan = scan
+        _editor = StateObject(wrappedValue: ModelEditor(scan: scan))
+    }
 
     var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                switch job.phase {
-                case .done:
-                    if let mesh = job.mesh {
-                        ModelSceneView(mesh: mesh, coverage: showCoverage).ignoresSafeArea(edges: .bottom)
-                    }
-                case .failed(let msg):
-                    VStack(spacing: 16) {
-                        Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
-                        Text(msg).multilineTextAlignment(.center).foregroundStyle(.secondary)
-                        Button("Try again") { job.build(scan) }.buttonStyle(.bordered)
-                    }
-                    .padding()
-                default:
-                    progress
-                }
-            }
-            .navigationTitle(ScanInfo.title(scan.lastPathComponent))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(job.phase == .done ? "Done" : "Cancel") { job.cancel(); dismiss() }
-                }
-                if job.phase == .done {
-                    ToolbarItem(placement: .principal) {
-                        Picker("Look", selection: $showCoverage) {
-                            Text("Clay").tag(false)
-                            Text("Coverage").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 180)
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Menu {
-                            if let url = job.shareURL {
-                                ShareLink(item: url) { Label("Share STL for printing", systemImage: "square.and.arrow.up") }
+        ZStack {
+            Color.black.ignoresSafeArea()
+            switch editor.phase {
+            case .done:
+                if let mesh = editor.mesh {
+                    ModelSceneView(mesh: mesh, version: editor.meshVersion, coverage: coverage)
+                        .ignoresSafeArea()
+                        // keep the model above the Adjust sheet
+                        .padding(.bottom, adjusting ? 230 : 0)
+                        .animation(.spring(response: 0.35, dampingFraction: 0.9), value: adjusting)
+                        .overlay(alignment: .top) {
+                            if editor.remeshing {
+                                ProgressView().tint(.white).padding(10).background(.ultraThinMaterial, in: Circle()).padding(.top, 64)
                             }
-                            Button { job.build(scan) } label: { Label("Rebuild", systemImage: "arrow.clockwise") }
-                        } label: { Image(systemName: "ellipsis.circle") }
-                    }
+                        }
                 }
-            }
-            .safeAreaInset(edge: .bottom) {
-                if job.phase == .done, let info = job.info { caption(info) }
+            case .failed(let msg):
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
+                    Text(msg).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                    Button("Try Again") { editor.rebuild() }.buttonStyle(.bordered)
+                }
+                .padding(32)
+            default:
+                progress
             }
         }
-        .task { job.open(scan) }
+        .overlay(alignment: .top) { topBar }
+        .overlay(alignment: .bottom) { if editor.phase == .done { bottomBar } }
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $adjusting) {
+            AdjustSheet(editor: editor)
+                .presentationDetents([.height(250), .medium])
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                .presentationBackground(.regularMaterial)
+                .presentationCornerRadius(28)
+        }
+        .alert("Couldn't apply that", isPresented: Binding(get: { editor.editError != nil }, set: { if !$0 { editor.editError = nil } })) {
+            Button("OK") {}
+        } message: { Text(editor.editError ?? "") }
+        .task { editor.open() }
+    }
+
+    private var topBar: some View {
+        HStack {
+            GlassButton(icon: "xmark") { editor.cancel(); dismiss() }
+            Spacer()
+            Text(ScanInfo.title(scan.lastPathComponent))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.9))
+            Spacer()
+            if let url = editor.shareURL, editor.phase == .done {
+                ShareLink(item: url) { GlassLabel(icon: "square.and.arrow.up") }
+            } else {
+                Color.clear.frame(width: 44, height: 44)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 4) {
+            barButton(coverage ? "Coverage" : "Clay", icon: coverage ? "circle.lefthalf.filled" : "circle.fill", on: coverage) {
+                withAnimation(.easeInOut(duration: 0.2)) { coverage.toggle() }
+            }
+            barButton("Adjust", icon: "slider.horizontal.3", on: adjusting) { adjusting = true }
+            Menu {
+                if let i = editor.info {
+                    Section(details(i)) {}
+                }
+                Button { editor.rebuild() } label: { Label("Rebuild from All Frames", systemImage: "arrow.clockwise") }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: 52, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .foregroundStyle(.white)
+        }
+        .padding(4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.08)))
+        .padding(.bottom, 12)
+    }
+
+    private func barButton(_ title: String, icon: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 16)
+                .frame(height: 44)
+                .background(on ? Color.white.opacity(0.16) : .clear, in: Capsule())
+        }
+        .foregroundStyle(.white)
+    }
+
+    private func details(_ i: ModelInfo) -> String {
+        let size = String(format: "%.0f × %.0f × %.0f mm", i.sizeMM[0], i.sizeMM[1], i.sizeMM[2])
+        let tri = i.triangles >= 1000 ? "\(i.triangles / 1000)k" : "\(i.triangles)"
+        return "\(size)\n\(tri) triangles · \(Int(i.holeFilledPercent.rounded()))% filled in\n"
+            + "\(i.frames) frames · \(i.lostFrames) lost · fit \(String(format: "%.1f", i.medianFitMM)) mm"
     }
 
     private var progress: some View {
-        VStack(spacing: 22) {
+        VStack(spacing: 20) {
             ZStack {
-                Circle().stroke(Color.white.opacity(0.15), lineWidth: 12)
+                Circle().stroke(Color.white.opacity(0.12), lineWidth: 6)
                 Circle()
-                    .trim(from: 0, to: job.phase == .meshing ? 1 : job.fraction)
-                    .stroke(Color.cyan, style: StrokeStyle(lineWidth: 12, lineCap: .round))
+                    .trim(from: 0, to: editor.phase == .fusing ? editor.fraction : 1)
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: 6, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                    .animation(.linear(duration: 0.15), value: job.fraction)
-                if job.phase == .meshing {
-                    ProgressView().controlSize(.large)
+                    .opacity(editor.phase == .fusing ? 1 : 0)
+                    .animation(.linear(duration: 0.15), value: editor.fraction)
+                if editor.phase == .fusing {
+                    Text("\(Int(editor.fraction * 100))")
+                        .font(.system(size: 34, weight: .semibold, design: .rounded).monospacedDigit())
                 } else {
-                    Text("\(Int(job.fraction * 100))%").font(.largeTitle.bold().monospacedDigit())
+                    ProgressView().controlSize(.large).tint(.white)
                 }
             }
-            .frame(width: 170, height: 170)
-            Group {
-                switch job.phase {
-                case .loading: Text("Opening…")
-                case .meshing: Text("Building the surface…")
-                default: Text(job.total > 0 ? "Fusing frame \(job.done) of \(job.total)" : "Starting…")
-                }
-            }
-            .font(.headline.monospacedDigit())
-            if job.phase == .fusing, job.done > 1 {
-                Text(String(format: "fit %.1f mm • %d lost", job.fitMM, job.lost))
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(job.lost > 0 ? .orange : .secondary)
-            }
+            .frame(width: 120, height: 120)
+            Text(phaseText)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         }
     }
 
-    private func caption(_ i: ModelInfo) -> some View {
-        VStack(spacing: 4) {
-            Text(String(format: "%.0f × %.0f × %.0f mm • %@ triangles • %.0f%% filled in",
-                        i.sizeMM[0], i.sizeMM[1], i.sizeMM[2], compact(i.triangles), i.holeFilledPercent))
-            Text(String(format: "%d frames, %d lost • fit %.1f mm • built in %.0f s", i.frames, i.lostFrames, i.medianFitMM, i.seconds))
-            if showCoverage {
-                Text("Grey: seen by the camera. Orange: never seen, filled in.").foregroundStyle(.orange)
-            }
+    private var phaseText: String {
+        switch editor.phase {
+        case .finishing: return "Finishing model"
+        case .meshing: return "Building surface"
+        case .fusing: return editor.total > 0 ? "Fusing \(editor.done) of \(editor.total)" : "Starting"
+        default: return ""
         }
-        .font(.footnote.monospacedDigit())
-        .foregroundStyle(.secondary)
-        .padding(8)
-        .frame(maxWidth: .infinity)
-        .background(.ultraThinMaterial)
+    }
+}
+
+/// Neck cut and smoothing, applied live (debounced) to the model behind the sheet.
+struct AdjustSheet: View {
+    @ObservedObject var editor: ModelEditor
+    @State private var s = MeshSettings()
+    @State private var loaded = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack {
+                    Text("Adjust").font(.headline)
+                    Spacer()
+                    if editor.remeshing { ProgressView().controlSize(.small) }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    row("Base", value: String(format: "%.0f cm below crown", s.neckCutCM))
+                    Slider(value: $s.neckCutCM, in: 15...44, step: 1).tint(.white)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Smoothing").font(.subheadline.weight(.semibold))
+                    Picker("Smoothing", selection: Binding(get: { s.preset?.rawValue ?? "custom" },
+                                                           set: { if let p = MeshSettings.Preset(rawValue: $0) { s = s.with(p) } })) {
+                        ForEach(MeshSettings.Preset.allCases) { p in Text(p.name).tag(p.rawValue) }
+                        if s.preset == nil { Text("Custom").tag("custom") }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                VStack(alignment: .leading, spacing: 14) {
+                    slider("Radius", $s.radiusMM, 1...5, 0.25, String(format: "%g mm", s.radiusMM),
+                           note: "How far the surface is averaged.")
+                    slider("Strength", $s.strength, 0...1, 0.05, "\(Int((s.strength * 100).rounded()))%",
+                           note: "0: only smooth where the camera saw little. 100%: smooth everywhere.")
+                    slider("Polish", intBinding(\.polish), 0...50, 1, s.polish == 0 ? "Off" : "\(s.polish)",
+                           note: "Evens out fine bumps without shrinking the head.")
+                    slider("Filled areas", intBinding(\.fillSmooth), 0...60, 1, s.fillSmooth == 0 ? "Off" : "\(s.fillSmooth)",
+                           note: "Extra smoothing on parts the camera never saw.")
+                }
+                Button("Reset") { s = MeshSettings() }
+                    .font(.subheadline)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                Text("New scans start with these settings.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 20)
+        }
+        .onAppear { if !loaded { s = editor.settings; loaded = true } }
+        .onChange(of: s) { _, new in editor.apply(new) }
     }
 
-    private func compact(_ n: Int) -> String { n >= 1000 ? "\(n / 1000)k" : "\(n)" }
+    private func intBinding(_ k: WritableKeyPath<MeshSettings, Int>) -> Binding<Double> {
+        Binding(get: { Double(s[keyPath: k]) }, set: { s[keyPath: k] = Int($0.rounded()) })
+    }
+
+    private func row(_ title: String, value: String) -> some View {
+        HStack {
+            Text(title).font(.subheadline.weight(.semibold))
+            Spacer()
+            Text(value).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+
+    private func slider(_ title: String, _ v: Binding<Double>, _ r: ClosedRange<Double>, _ step: Double, _ label: String, note: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            row(title, value: label)
+            Slider(value: v, in: r, step: step).tint(.white)
+            Text(note).font(.caption).foregroundStyle(.tertiary)
+        }
+    }
+}
+
+struct GlassLabel: View {
+    let icon: String
+    var body: some View {
+        Image(systemName: icon)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 44, height: 44)
+            .background(.ultraThinMaterial, in: Circle())
+            .overlay(Circle().strokeBorder(.white.opacity(0.08)))
+    }
+}
+
+struct GlassButton: View {
+    let icon: String
+    let action: () -> Void
+    var body: some View { Button(action: action) { GlassLabel(icon: icon) } }
 }
 
 struct ModelSceneView: UIViewRepresentable {
     let mesh: FusedMesh
+    let version: Int
     let coverage: Bool
 
     final class Coordinator {
-        var node: SCNNode?
-        var clay: SCNGeometry?
-        var tinted: SCNGeometry?
+        var scene: ModelScene?
+        var version = -1
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -270,92 +388,26 @@ struct ModelSceneView: UIViewRepresentable {
         view.backgroundColor = .black
         view.antialiasingMode = .multisampling4X
         view.allowsCameraControl = true
-        let scene = SCNScene()
-
-        let normals = mesh.vertexNormals()
-        func source<T>(_ a: [T], _ semantic: SCNGeometrySource.Semantic, components: Int) -> SCNGeometrySource {
-            let data = a.withUnsafeBufferPointer { Data(buffer: $0) }
-            return SCNGeometrySource(data: data, semantic: semantic, vectorCount: a.count, usesFloatComponents: true,
-                                     componentsPerVector: components, bytesPerComponent: 4, dataOffset: 0,
-                                     dataStride: MemoryLayout<T>.stride)
-        }
-        var idx = [UInt32]()
-        idx.reserveCapacity(mesh.faces.count * 3)
-        for f in mesh.faces { idx += [f.x, f.y, f.z] }
-        let element = SCNGeometryElement(data: idx.withUnsafeBufferPointer { Data(buffer: $0) }, primitiveType: .triangles,
-                                         primitiveCount: mesh.faces.count, bytesPerIndex: 4)
-        let pos = source(mesh.vertices, .vertex, components: 3)
-        let nrm = source(normals, .normal, components: 3)
-        // observed -> light grey, filled in -> orange (linear RGB: SceneKit doesn't gamma-decode vertex colours)
-        let seen = SIMD4<Float>(0.55, 0.55, 0.55, 1), filled = SIMD4<Float>(0.9, 0.25, 0.02, 1)
-        let tint = mesh.confidence.map { c -> SIMD4<Float> in
-            let t = min(max((c - 0.25) / 0.5, 0), 1)
-            return filled + (seen - filled) * t
-        }
-        func material() -> SCNMaterial {
-            let m = SCNMaterial()
-            m.lightingModel = .physicallyBased
-            m.diffuse.contents = UIColor(white: 0.75, alpha: 1)
-            m.roughness.contents = 0.6
-            m.metalness.contents = 0.0
-            return m
-        }
-        let clay = SCNGeometry(sources: [pos, nrm], elements: [element])
-        clay.materials = [material()]
-        let tinted = SCNGeometry(sources: [pos, nrm, source(tint, .color, components: 4)], elements: [element])
-        let tm = material()
-        tm.diffuse.contents = UIColor.white
-        tinted.materials = [tm]
-        context.coordinator.clay = clay
-        context.coordinator.tinted = tinted
-
-        let node = SCNNode(geometry: coverage ? tinted : clay)
-        scene.rootNode.addChildNode(node)
-        context.coordinator.node = node
-
-        // World frame: y up (gravity), z = the first frame's viewing direction. Start in front of
-        // the face, i.e. on the side the first frame was taken from, looking at the head.
-        var lo = SIMD3<Float>(repeating: .infinity), hi = SIMD3<Float>(repeating: -.infinity)
-        for p in mesh.vertices { lo = simd_min(lo, p); hi = simd_max(hi, p) }
-        let up = SIMD3<Float>(mesh.up)
-        var target = (lo + hi) / 2
-        target += up * (simd_dot(hi - target, up) - 0.12)       // about eye level: 12 cm below the crown
-        let cam = SCNNode()
-        cam.camera = SCNCamera()
-        cam.camera?.zNear = 0.01
-        cam.camera?.zFar = 10
-        cam.camera?.fieldOfView = 40
-        let eye = target - SIMD3<Float>(0, 0, 0.75)
-        cam.simdPosition = eye
-        // explicit basis: SCNNode.look(at:) does nothing for an exact half turn, which this is
-        let back = simd_normalize(eye - target)
-        let right = simd_normalize(simd_cross(up, back))
-        cam.simdOrientation = simd_quatf(simd_float3x3(columns: (right, simd_cross(back, right), back)))
-        scene.rootNode.addChildNode(cam)
-
-        let key = SCNNode()
-        key.light = SCNLight()
-        key.light?.type = .directional
-        key.light?.intensity = 1000
-        key.eulerAngles = SCNVector3(-0.4, 0.5, 0)
-        cam.addChildNode(key)
-        let fill = SCNNode()
-        fill.light = SCNLight()
-        fill.light?.type = .ambient
-        fill.light?.intensity = 300
-        scene.rootNode.addChildNode(fill)
-
-        view.scene = scene
-        view.pointOfView = cam
-        view.defaultCameraController.interactionMode = .orbitTurntable
-        view.defaultCameraController.worldUp = SCNVector3(up.x, up.y, up.z)
-        view.defaultCameraController.target = SCNVector3(target.x, target.y, target.z)
-        view.defaultCameraController.inertiaEnabled = true
+        let ms = ModelScene(mesh: mesh)
+        ms.coverage = coverage
+        context.coordinator.scene = ms
+        context.coordinator.version = version
+        view.scene = ms.scene
+        view.pointOfView = ms.cameraNode
+        let c = view.defaultCameraController
+        c.interactionMode = .orbitTurntable
+        c.worldUp = SCNVector3(ms.up.x, ms.up.y, ms.up.z)
+        c.target = SCNVector3(ms.target.x, ms.target.y, ms.target.z)
+        c.inertiaEnabled = true
         return view
     }
 
     func updateUIView(_ view: SCNView, context: Context) {
-        let c = context.coordinator
-        c.node?.geometry = coverage ? c.tinted : c.clay
+        guard let ms = context.coordinator.scene else { return }
+        if context.coordinator.version != version {
+            context.coordinator.version = version
+            ms.update(mesh: mesh)          // camera stays put
+        }
+        if ms.coverage != coverage { ms.coverage = coverage }
     }
 }

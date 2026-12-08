@@ -21,12 +21,12 @@ final class SessionWriter {
     private var depthSize = (width: 0, height: 0)
     private let io = DispatchQueue(label: "headscan.io", qos: .utility)
     private let ci = CIContext()
-    private let mode: String
     private let depthScale: Float = 1e-4   // metres per count
     private let orientation: OrientationHint?
     private let gravityAtStart: SIMD3<Double>?
+    private let maxDepth: Double
 
-    init(mode: String, orientation: OrientationHint? = nil, gravityAtStart: SIMD3<Double>? = nil) throws {
+    init(orientation: OrientationHint? = nil, gravityAtStart: SIMD3<Double>? = nil, maxDepth: Double = 0.8) throws {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyyMMdd-HHmmss"
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -35,9 +35,9 @@ final class SessionWriter {
             try FileManager.default.createDirectory(at: root.appendingPathComponent(sub),
                                                     withIntermediateDirectories: true)
         }
-        self.mode = mode
         self.orientation = orientation
         self.gravityAtStart = gravityAtStart
+        self.maxDepth = maxDepth
     }
 
     /// Called on the capture data queue. Copies what it needs and does file I/O on its own queue.
@@ -95,7 +95,8 @@ final class SessionWriter {
             "created": ISO8601DateFormatter().string(from: Date()),
             "device": SessionWriter.modelIdentifier(),
             "system": UIDevice.current.systemVersion,
-            "scan_mode": mode,
+            "scan_mode": "orbit",
+            "max_depth_m": maxDepth,   // the app's "exclude beyond" setting while recording
             "depth": ["width": depthSize.width, "height": depthSize.height, "scale_m": Double(depthScale),
                       "filtered": false, "orientation": "sensor-native"],
             "intrinsics": calibration?["intrinsics"] ?? NSNull(),

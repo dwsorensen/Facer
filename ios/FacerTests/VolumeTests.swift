@@ -1,0 +1,113 @@
+import Metal
+import XCTest
+import simd
+@testable import Facer
+
+/// A head-and-shoulders made of spheres and a cylinder, fully observed: what the live engine
+/// would hand the mesher, without needing frames.
+final class FakeVolume: FusedVolume {
+    let device: MTLDevice
+    let tsdf: MTLBuffer
+    let weight: MTLBuffer
+    let dims: SIMD3<Int32>
+    let origin = SIMD3<Double>(-0.24, -0.45, -0.24)
+    let voxel = 0.004
+    let trunc = 0.012
+    let up = SIMD3<Double>(0, 1, 0)
+
+    init() throws {
+        device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let n = SIMD3<Int32>(120, 125, 120)
+        dims = n
+        let nv = Int(n.x * n.y * n.z)
+        tsdf = device.makeBuffer(length: nv * 4, options: .storageModeShared)!
+        weight = device.makeBuffer(length: nv * 4, options: .storageModeShared)!
+        let T = tsdf.contents().bindMemory(to: Float.self, capacity: nv)
+        let W = weight.contents().bindMemory(to: Float.self, capacity: nv)
+        for i in 0..<Int(n.x) { for j in 0..<Int(n.y) { for k in 0..<Int(n.z) {
+            let p = origin + (SIMD3<Double>(Double(i), Double(j), Double(k)) + 0.5) * voxel
+            let head = simd_length(p - SIMD3(0, -0.10, 0)) - 0.09                       // crown at y = -0.01
+            let neck = max(simd_length(SIMD2(p.x, p.z)) - 0.05, p.y + 0.10)              // below the head
+            let shoulders = simd_length((p - SIMD3(0, -0.36, 0)) / SIMD3(2.2, 1, 1)) * 1 - 0.09
+            let d = min(head, neck, shoulders)
+            let idx = (i * Int(n.y) + j) * Int(n.z) + k
+            T[idx] = Float(max(-1, min(1, d / trunc)))
+            W[idx] = 10
+        } } }
+    }
+}
+
+final class VolumeTests: XCTestCase {
+    func testNeckCutSetsHeightAndStoredVolumeMeshesTheSame() throws {
+        let v = try FakeVolume()
+        for cut in [20.0, 38.0] {
+            var s = MeshSettings()
+            s.neckCutCM = cut
+            let m = try XCTUnwrap(v.extractMesh(s))
+            let ys = m.vertices.map(\.y)
+            let height = Double(ys.max()! - ys.min()!) * 100
+            XCTAssertEqual(height, cut, accuracy: 1.0, "model height should be the neck cut (cm)")
+        }
+        let s = MeshSettings()
+        let live = try XCTUnwrap(v.extractMesh(s))
+        let back = try StoredVolume(data: StoredVolume.encode(v), device: v.device)
+        let stored = try XCTUnwrap(back.extractMesh(s))
+        XCTAssertEqual(Double(stored.faces.count), Double(live.faces.count), accuracy: Double(live.faces.count) * 0.01)
+    }
+
+    func testPresetsAreDistinctAndRecognised() {
+        let base = MeshSettings()
+        XCTAssertEqual(base.preset, .crisp)
+        let all = MeshSettings.Preset.allCases.map { base.with($0) }
+        for i in 0..<all.count { for j in (i + 1)..<all.count { XCTAssertNotEqual(all[i], all[j]) } }
+        // each step smooths at least as much as the one before
+        for (a, b) in zip(all, all.dropFirst()) {
+            XCTAssertLessThanOrEqual(a.radiusMM, b.radiusMM)
+            XCTAssertLessThan(a.polish, b.polish)
+        }
+        for p in MeshSettings.Preset.allCases { XCTAssertEqual(base.with(p).preset, p) }
+        var custom = base
+        custom.polish = 7
+        XCTAssertNil(custom.preset)
+    }
+
+    func testSmoothingReducesRoughness() throws {
+        // a bumpy sphere: polish and strength should flatten the bumps
+        let v = try FakeVolume()
+        let T = v.tsdf.contents().bindMemory(to: Float.self, capacity: 120 * 125 * 120)
+        for i in Swift.stride(from: 0, to: 120 * 125 * 120, by: 7) { T[i] = max(-1, min(1, T[i] + 0.3)) }
+        func roughness(_ m: FusedMesh) -> Double {
+            // mean distance of vertices from their neighbours' mean, mm
+            var sum = SIMD3<Float>.zero
+            var acc = 0.0
+            let adj = MeshOps.Adjacency((vertices: m.vertices, faces: m.faces))
+            for i in 0..<m.vertices.count where adj.start[i + 1] > adj.start[i] {
+                sum = .zero
+                for q in adj.start[i]..<adj.start[i + 1] { sum += m.vertices[Int(adj.nbr[q])] }
+                acc += Double(simd_length(sum / Float(adj.start[i + 1] - adj.start[i]) - m.vertices[i]))
+            }
+            return acc / Double(m.vertices.count) * 1000
+        }
+        let crisp = try XCTUnwrap(v.extractMesh(MeshSettings().with(.crisp)))
+        let soft = try XCTUnwrap(v.extractMesh(MeshSettings().with(.soft)))
+        XCTAssertLessThan(roughness(soft), roughness(crisp) * 0.8)
+    }
+}
+
+final class ThemeTests: XCTestCase {
+    func testEveryStyleRendersAndExclusionBlanksTheBackground() throws {
+        let w = 64, h = 64
+        var d = DepthColormap.sampleDepth(w: w, h: h)
+        d[0] = 0.9                                   // a far pixel, beyond 0.8
+        for s in DepthStyle.allCases {
+            let img = try XCTUnwrap(DepthColormap.image(d, w: w, h: h, style: s, maxDepth: 0.8))
+            XCTAssertEqual(img.width, w)
+            let px = try XCTUnwrap(img.dataProvider?.data as Data?)
+            let corner = px.withUnsafeBytes { $0.load(as: UInt32.self) }
+            XCTAssertEqual(corner, s.palette.background, "\(s): beyond the exclusion distance is background")
+            let centre = px.withUnsafeBytes { $0.load(fromByteOffset: ((h / 2) * w + w / 2) * 4, as: UInt32.self) }
+            XCTAssertNotEqual(centre, s.palette.background, "\(s): the face is drawn")
+            XCTAssertEqual(s.isContour, s.palette.minor != nil)
+        }
+    }
+}
