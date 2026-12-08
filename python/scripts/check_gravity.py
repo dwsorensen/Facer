@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import numpy as np  # noqa: E402
 
-from headscan.session import Session  # noqa: E402
+from headscan.session import Session, resolve_session_path  # noqa: E402
 
 
 def candidates():
@@ -32,7 +32,7 @@ def candidates():
 
 
 def main():
-    sess = Session.load(sys.argv[1])
+    sess = Session.load(resolve_session_path(os.path.expanduser(sys.argv[1])))
     P = json.load(open(sys.argv[2]))
     poses = [np.array(T) for T in P["poses_world_from_camera"]]
     ids = P["frame_ids"]

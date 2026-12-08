@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import zipfile
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -160,3 +161,27 @@ def R_to_quat(R: np.ndarray) -> np.ndarray:
             q = [(R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s]
     q = np.array(q)
     return q / np.linalg.norm(q)
+
+
+def resolve_session_path(path: str, extract_root: str | None = None) -> str:
+    """Accept a session folder, or a .zip of one (as AirDropped from the app's Scans screen).
+
+    A zip is extracted once into `extract_root/<zip name>/` (default: python/data/scans/) and the
+    folder inside it that holds session.json is returned. Re-running on the same zip reuses the
+    extracted copy.
+    """
+    if os.path.isdir(path) or not path.lower().endswith(".zip"):
+        return path
+    if extract_root is None:
+        extract_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "scans")
+    dest = os.path.join(extract_root, os.path.splitext(os.path.basename(path))[0])
+    if not os.path.isdir(dest):
+        tmp = dest + ".partial"
+        with zipfile.ZipFile(path) as z:
+            z.extractall(tmp)   # zipfile drops absolute paths and ".." components
+        os.replace(tmp, dest)
+    for root, dirs, files in os.walk(dest):
+        dirs[:] = [d for d in dirs if not d.startswith("__MACOSX")]
+        if "session.json" in files:
+            return root
+    raise FileNotFoundError(f"{path}: no session.json inside")

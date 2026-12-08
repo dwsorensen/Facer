@@ -2,6 +2,7 @@
 """Reconstruct a printable head mesh from a scan session folder (from the phone or synthetic).
 
     python3 scripts/reconstruct.py path/to/session --out out/my_scan
+    python3 scripts/reconstruct.py ~/Downloads/20261207-153000.zip    # AirDropped from the app
 
 Writes head.stl (millimetres, z up, base at z = 0), head.ply (metres, with per-vertex
 confidence), poses.json (world<-camera per frame) and preview.png.
@@ -19,7 +20,7 @@ import numpy as np  # noqa: E402
 
 from headscan.mesh import extract, to_print_frame  # noqa: E402
 from headscan.pipeline import Params, reconstruct  # noqa: E402
-from headscan.session import Session  # noqa: E402
+from headscan.session import Session, resolve_session_path  # noqa: E402
 
 
 def preview(mesh, res, path):
@@ -69,6 +70,7 @@ def main():
     ap.add_argument("--neck-cut-cm", type=float, default=25.0, help="flat base this far below the crown")
     ap.add_argument("--z-max", type=float, default=0.8, help="ignore depth beyond this (metres)")
     a = ap.parse_args()
+    a.session = resolve_session_path(os.path.expanduser(a.session))
     out = a.out or os.path.join("out", os.path.basename(os.path.normpath(a.session)))
     os.makedirs(out, exist_ok=True)
 

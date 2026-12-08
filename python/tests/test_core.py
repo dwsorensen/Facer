@@ -10,7 +10,7 @@ import numpy as np  # noqa: E402
 from headscan.distortion import Undistorter  # noqa: E402
 from headscan.filters import vertex_normal_maps  # noqa: E402
 from headscan.icp import exp_so3, track  # noqa: E402
-from headscan.session import Intrinsics, Session, write_depth_u16  # noqa: E402
+from headscan.session import Intrinsics, Session, resolve_session_path, write_depth_u16  # noqa: E402
 from headscan.tsdf import TSDFVolume  # noqa: E402
 
 K = Intrinsics(300.0, 300.0, 159.5, 119.5, 320, 240)
@@ -44,6 +44,17 @@ def test_session_roundtrip():
         back = s.read_depth(0)
         assert back[0, 0] == 0
         assert np.max(np.abs(back - d)) <= 0.5e-4 + 1e-7
+
+        # the same folder zipped the way the app's share button does it (folder at the top level)
+        import shutil
+        scan = os.path.join(tmp, "zipsrc", "20261207-120000")
+        shutil.copytree(tmp, scan, ignore=shutil.ignore_patterns("zipsrc"))
+        zpath = shutil.make_archive(os.path.join(tmp, "20261207-120000"), "zip", os.path.join(tmp, "zipsrc"))
+        found = resolve_session_path(zpath, extract_root=os.path.join(tmp, "extracted"))
+        assert found == os.path.join(tmp, "extracted", "20261207-120000", "20261207-120000")
+        assert np.array_equal(Session.load(found).read_depth(0), back)
+        assert resolve_session_path(zpath, extract_root=os.path.join(tmp, "extracted")) == found  # reuses
+        assert resolve_session_path(tmp) == tmp
 
 
 def test_identity_lut_is_noop():
