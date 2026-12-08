@@ -1,6 +1,6 @@
 import XCTest
 import simd
-@testable import HeadScan
+@testable import Facer
 
 final class OrientationTests: XCTestCase {
     /// Independent check of the camera_from_device table: with the phone upright in portrait,

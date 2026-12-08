@@ -1,5 +1,6 @@
-// The saved scans: size, length, and a share button that zips a scan folder so it can be
-// AirDropped to the Mac (then: python3 scripts/reconstruct.py ~/Downloads/<name>.zip).
+// The saved scans. Tap one to build (or open) its 3D model on the phone; the menu shares the
+// raw scan as a .zip (AirDrop to the Mac: python3 scripts/reconstruct.py ~/Downloads/<name>.zip)
+// or the model as an STL.
 
 import SwiftUI
 import UIKit
@@ -13,6 +14,16 @@ struct ScanInfo: Identifiable, Hashable {
     var mode: String
     var bytes: Int64
     var finished: Bool          // session.json written (an interrupted scan has none)
+    var hasModel = false
+
+    /// "Dec 7 at 8:44 PM" from the folder name yyyyMMdd-HHmmss.
+    static func title(_ name: String) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        guard let d = f.date(from: name) else { return name }
+        return d.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+    }
 
     static func scansFolder() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Scans")
@@ -28,6 +39,7 @@ struct ScanInfo: Identifiable, Hashable {
 
     static func load(_ url: URL) -> ScanInfo {
         var info = ScanInfo(url: url, name: url.lastPathComponent, frames: 0, seconds: 0, mode: "", bytes: 0, finished: false)
+        info.hasModel = ModelStore.exists(url)
         if let data = try? Data(contentsOf: url.appendingPathComponent("session.json")),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             info.finished = true
@@ -74,31 +86,43 @@ struct ScansView: View {
     @State private var error: String?
     @State private var viewing: SelfieItem?
 
+    @State private var model: ModelItem?
+
     var body: some View {
         NavigationStack {
             List {
                 if scans.isEmpty && !loading {
-                    Text("No scans yet.").foregroundStyle(.secondary)
+                    ContentUnavailableView("No scans yet", systemImage: "person.crop.circle.badge.questionmark",
+                                           description: Text("Record one with Start scan."))
                 }
                 ForEach(scans) { s in
-                    HStack {
-                        Button { view3D(s) } label: {
-                            Image(systemName: "rotate.3d").font(.title3)
+                    HStack(spacing: 14) {
+                        Button { model = ModelItem(scan: s.url) } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: s.hasModel ? "cube.fill" : "cube")
+                                    .font(.title2)
+                                    .foregroundStyle(s.hasModel ? Color.cyan : Color.secondary)
+                                    .frame(width: 32)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(title(s)).font(.headline)
+                                    Text(detail(s)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    Text(s.hasModel ? "3D model ready" : (s.finished ? "Tap to build the 3D model" : "Interrupted scan"))
+                                        .font(.caption)
+                                        .foregroundStyle(s.hasModel ? Color.cyan : Color.secondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.plain)
                         .disabled(!s.finished)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(s.name).font(.headline.monospacedDigit())
-                            Text(detail(s)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                        Spacer()
                         if zipping == s.url {
                             ProgressView()
                         } else {
-                            Button { share(s) } label: { Image(systemName: "square.and.arrow.up") }
-                                .buttonStyle(.borderless)
+                            menu(s)
                         }
                     }
+                    .padding(.vertical, 4)
                     .swipeActions {
                         Button(role: .destructive) { toDelete = s } label: { Label("Delete", systemImage: "trash") }
                     }
@@ -108,9 +132,10 @@ struct ScansView: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
             .overlay { if loading { ProgressView() } }
             .safeAreaInset(edge: .bottom) {
-                Text("Share › AirDrop sends a .zip to your Mac's Downloads. Then:\npython3 scripts/reconstruct.py ~/Downloads/NAME.zip")
-                    .font(.caption2.monospaced())
+                Text("Models are built on the phone. For the Mac pipeline, share the scan (.zip) by AirDrop and run scripts/reconstruct.py on it.")
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
                     .padding(10)
                     .frame(maxWidth: .infinity)
                     .background(.ultraThinMaterial)
@@ -119,15 +144,38 @@ struct ScansView: View {
                 get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }), titleVisibility: .visible) {
                 Button("Delete scan", role: .destructive) { if let s = toDelete { delete(s) } }
             } message: {
-                Text("This removes it from the phone. It can't be undone.")
+                Text("This removes the scan and its model from the phone. It can't be undone.")
             }
             .alert("Something went wrong", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("OK") {}
             } message: { Text(error ?? "") }
             .sheet(item: $sharing) { item in ActivityView(items: [item.url]) }
             .fullScreenCover(item: $viewing) { item in SelfieView(snapshot: item.snapshot, title: item.title) }
+            .fullScreenCover(item: $model, onDismiss: { Task { await reload() } }) { item in ModelView(scan: item.scan) }
         }
         .task { await reload() }
+    }
+
+    private func menu(_ s: ScanInfo) -> some View {
+        Menu {
+            if s.hasModel {
+                Button { shareSTL(s) } label: { Label("Share 3D model (.stl)", systemImage: "printer") }
+            }
+            Button { share(s) } label: { Label("Share scan data (.zip)", systemImage: "doc.zipper") }
+            if s.finished {
+                Button { view3D(s) } label: { Label("View one depth frame", systemImage: "camera.metering.center.weighted") }
+            }
+            Divider()
+            Button(role: .destructive) { toDelete = s } label: { Label("Delete", systemImage: "trash") }
+        } label: {
+            Image(systemName: "ellipsis.circle").font(.title3).frame(width: 36, height: 36)
+        }
+    }
+
+    private func title(_ s: ScanInfo) -> String { ScanInfo.title(s.name) }
+
+    private func shareSTL(_ s: ScanInfo) {
+        if let url = ModelStore.shareableSTL(s.url) { sharing = ShareItem(url: url) } else { error = "Couldn't read the model." }
     }
 
     private func detail(_ s: ScanInfo) -> String {
@@ -158,7 +206,7 @@ struct ScansView: View {
     private func view3D(_ s: ScanInfo) {
         Task {
             if let snap = await Task.detached(operation: { DepthSnapshot.load(session: s.url) }).value {
-                viewing = SelfieItem(snapshot: snap, title: "Middle frame of \(s.name)")
+                viewing = SelfieItem(snapshot: snap, title: "One frame of \(title(s))")
             } else {
                 error = "Couldn't read a frame from \(s.name)."
             }

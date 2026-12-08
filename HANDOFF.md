@@ -1,4 +1,26 @@
-# Handoff: HeadScan prototype
+# Handoff: Facer (formerly HeadScan) prototype
+
+## Update, Dec 7 2026 evening: on-device fusion, renamed to Facer
+
+* **The app runs on the phone** (iPhone 15 Pro) and made a first real scan (20261207-204403, a
+  self-held swivel). check_gravity.py confirmed `camera_from_device`; capture and IMU clocks agree
+  to ±5 ms. The Python reconstruction of it shows a good face; the back of the head is 45%
+  filled in because it was never seen, and head-vs-shoulder motion gives 2–3 mm ICP residuals.
+* **On-device fusion** (`ios/Fusion/`): the whole pipeline in Metal plus the mesher, run after a
+  scan from the saved frames. It reproduces the Python benchmark (skin RMS 0.108 vs 0.109 mm) and
+  is ~20× faster on the Mac's GPU; numbers and the `facerfuse` checker are in ios/README.md.
+  The app: *Build 3D model* after a scan or from Scans, progress, clay/coverage viewer, STL share.
+* **Renamed to Facer** (display name, Xcode project, targets, folders). Bundle id and session
+  format name unchanged.
+* **Depth view colour maps** (turbo, viridis, magma, grey, contour lines) with a legend; the
+  Scans list and main screen were tidied; the 3D selfie's colours now decode sRGB (they were
+  washed out).
+
+Next: build a model on the phone and note the time (info.json in the scan's `model/` folder);
+head-only tracking (ignore points far from the head so the shoulders don't pull ICP); then live
+fusion during capture (the engine already takes one frame at a time).
+
+## Update, Dec 7 2026 (Mac session, Xcode 27.2, no phone connected)
 
 ## Update, Dec 7 2026 (Mac session, Xcode 27.2, no phone connected)
 
@@ -185,7 +207,8 @@ At about 0.2 s per frame on 4 CPU cores, a phone GPU should manage 15 frames per
 6. **Tracking robustness:** add a colour term (hair and skin texture constrain the back-of-head
    rotation), keep shoulders in view, try ARKit face tracking as a pose prior while the face is
    visible, add relocalisation after tracking loss, and loop closure if real drift needs it.
-7. **On-device fusion in Metal** for live feedback (see above).
+7. **On-device fusion in Metal**: done after capture (Dec 7, `ios/Fusion`); next make it live
+   during capture for coverage feedback.
 8. **Print prep:** hollowing with a wall thickness, scale-to-size, 3MF export, optional colour
    texture from the saved JPEGs.
 

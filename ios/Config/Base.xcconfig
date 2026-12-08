@@ -1,4 +1,4 @@
-// Shared build settings for the HeadScan app target.
+// Shared build settings for the Facer app target.
 // Personal signing settings go in Config/Local.xcconfig (gitignored), for example:
 //
 //   DEVELOPMENT_TEAM = ABCDE12345

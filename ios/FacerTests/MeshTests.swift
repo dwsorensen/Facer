@@ -1,6 +1,6 @@
 import XCTest
 import simd
-@testable import HeadScan
+@testable import Facer
 
 final class MeshTests: XCTestCase {
     /// Marching cubes on two touching blobs (forces saddle faces): closed, manifold, right volume sign.

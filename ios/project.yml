@@ -1,21 +1,21 @@
 # XcodeGen spec. On the Mac:  brew install xcodegen && cd ios && xcodegen
-# then open HeadScan.xcodeproj, plug in the phone, Run. Signing: see Config/Base.xcconfig.
-name: HeadScan
+# then open Facer.xcodeproj, plug in the phone, Run. Signing: see Config/Base.xcconfig.
+name: Facer
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
     iOS: "17.0"
 targets:
-  HeadScan:
+  Facer:
     type: application
     platform: iOS
-    sources: [HeadScan, Fusion]
+    sources: [Facer, Fusion]
     info:
-      path: HeadScan/Info.plist
+      path: Facer/Info.plist
       properties:
-        CFBundleDisplayName: HeadScan
-        NSCameraUsageDescription: HeadScan uses the front depth camera to measure the shape of a head.
-        NSMotionUsageDescription: HeadScan uses motion data to guide the scan and to help line up frames.
+        CFBundleDisplayName: Facer
+        NSCameraUsageDescription: Facer uses the front depth camera to measure the shape of a head.
+        NSMotionUsageDescription: Facer uses motion data to guide the scan and to help line up frames.
         UIFileSharingEnabled: true               # scans show up in Finder (iPhone > Files) and the Files app
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}
@@ -29,12 +29,12 @@ targets:
       base:
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-  HeadScanTests:
+  FacerTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [HeadScanTests]
+    sources: [FacerTests]
     dependencies:
-      - target: HeadScan
+      - target: Facer
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
@@ -50,9 +50,9 @@ targets:
         PRODUCT_NAME: facerfuse
         CODE_SIGN_IDENTITY: "-"
 schemes:
-  HeadScan:
+  Facer:
     build:
       targets:
-        HeadScan: all
+        Facer: all
     test:
-      targets: [HeadScanTests]
+      targets: [FacerTests]

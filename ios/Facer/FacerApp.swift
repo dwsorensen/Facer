@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct HeadScanApp: App {
+struct FacerApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()

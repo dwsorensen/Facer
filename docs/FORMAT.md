@@ -1,7 +1,7 @@
 # Scan session format (version 1)
 
 One folder per scan. The iPhone app writes it to `Documents/Scans/<yyyyMMdd-HHmmss>/` (visible in
-the Files app and in Finder › iPhone › Files › HeadScan). The app's Scans screen can also share a
+the Files app and in Finder › iPhone › Files › Facer). The app's Scans screen can also share a
 scan as `<name>.zip` (the folder at the top level of the zip); `reconstruct.py` and
 `check_gravity.py` accept the zip directly. The synthetic generator writes the same
 layout. `python/headscan/session.py` reads it.
@@ -11,6 +11,10 @@ layout. `python/headscan/session.py` reads it.
   session.json
   depth/000000.u16     one file per frame
   color/000000.jpg     optional, same instant and orientation as the depth frame
+  model/               optional, written by the app's on-device fusion; readers ignore it
+    head.stl           binary STL, millimetres, print frame (z up, base at z = 0, centred in x/y)
+    head.ply           binary PLY, world frame, metres, per-vertex float "confidence" (0 = filled in)
+    info.json          triangles, size, hole-filled %, timing, up vector, cut height
 ```
 
 ## Depth files

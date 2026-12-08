@@ -203,8 +203,11 @@ struct SelfieMesh {
     }
 
     private static func colorSource(_ c: [SIMD3<Float>]) -> SCNGeometrySource {
-        // RGBA floats: SceneKit's Metal renderer does not draw 3-component vertex colours reliably
-        let rgba = c.map { SIMD4<Float>($0.x, $0.y, $0.z, 1) }
+        // RGBA floats: SceneKit's Metal renderer does not draw 3-component vertex colours reliably.
+        // SceneKit treats vertex colours as linear; camera pixels are sRGB, so decode them first
+        // (without this the colours look washed out).
+        func lin(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        let rgba = c.map { SIMD4<Float>(lin($0.x), lin($0.y), lin($0.z), 1) }
         let data = rgba.withUnsafeBufferPointer { Data(buffer: $0) }
         return SCNGeometrySource(data: data, semantic: .color, vectorCount: rgba.count, usesFloatComponents: true,
                                  componentsPerVector: 4, bytesPerComponent: 4, dataOffset: 0,
@@ -217,7 +220,7 @@ struct SelfieMesh {
         let header = """
         ply
         format binary_little_endian 1.0
-        comment HeadScan 3D selfie, millimetres
+        comment Facer 3D selfie, millimetres
         element vertex \(positions.count)
         property float x
         property float y

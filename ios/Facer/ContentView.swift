@@ -12,6 +12,8 @@ struct ContentView: View {
     @State private var selfie: SelfieItem?
     @State private var showScans = false
     @State private var grabbing = false
+    @State private var model: ModelItem?
+    @AppStorage("depthStyle") private var depthStyle: DepthStyle = .turbo
 
     /// Two loops make a full scan.
     private var targetDegrees: Double { 360 * Double(capture.guide.loops) }
@@ -38,6 +40,7 @@ struct ContentView: View {
             VStack(spacing: 14) {
                 topBar
                 distanceReadout
+                if showDepth && !capture.isRecording { legend }
                 if capture.isRecording { progressRing }
                 Spacer()
                 if let s = capture.lastSummary, !capture.isRecording { summaryCard(s) }
@@ -54,25 +57,69 @@ struct ContentView: View {
             if phase == .active { capture.resume() }
         }
         .onChange(of: showDepth) { _, on in capture.setDepthView(on) }
+        .onChange(of: depthStyle) { _, s in capture.setDepthStyle(s) }
+        .onChange(of: coverOpen) { _, open in
+            // the camera and the GPU fusion would compete; nothing to see behind a full-screen view anyway
+            if open { capture.stop() } else { capture.start() }
+        }
         .fullScreenCover(item: $selfie) { item in SelfieView(snapshot: item.snapshot, title: item.title) }
+        .fullScreenCover(item: $model) { item in ModelView(scan: item.scan) }
         .sheet(isPresented: $showScans) { ScansView() }
     }
+
+    private var coverOpen: Bool { model != nil || showScans || selfie != nil }
 
     // MARK: pieces
 
     private var topBar: some View {
-        HStack {
-            Text(capture.isRecording ? "Hold still" : "HeadScan")
-                .font(.system(size: 36, weight: .bold))
+        HStack(spacing: 10) {
+            if capture.isRecording {
+                Text("Hold still").font(.system(size: 36, weight: .bold))
+            } else {
+                Text("Facer").font(.system(size: 30, weight: .heavy, design: .rounded))
+            }
             Spacer()
+            if showDepth {
+                Menu {
+                    Picker("Colours", selection: $depthStyle) {
+                        ForEach(DepthStyle.allCases) { s in Text(s.name).tag(s) }
+                    }
+                } label: {
+                    Image(systemName: "paintpalette.fill")
+                        .font(.title3)
+                        .frame(width: 40, height: 32)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                .tint(.white)
+            }
             Picker("View", selection: $showDepth) {
                 Image(systemName: "camera").tag(false)
-                Image(systemName: "cube.transparent").tag(true)
+                Image(systemName: "square.stack.3d.down.forward").tag(true)
             }
             .pickerStyle(.segmented)
             .frame(width: 110)
         }
         .padding(.horizontal)
+    }
+
+    /// Colour scale of the depth view, far to near.
+    private var legend: some View {
+        VStack(spacing: 3) {
+            RoundedRectangle(cornerRadius: 4)
+                .fill(LinearGradient(colors: depthStyle.stops, startPoint: .leading, endPoint: .trailing))
+                .frame(width: 220, height: 8)
+            HStack {
+                Text(String(format: "%.0f cm", DepthColormap.far * 100))
+                Spacer()
+                Text(depthStyle == .contours ? String(format: "lines every %.0f mm", DepthColormap.contourStep * 1000) : depthStyle.name)
+                Spacer()
+                Text(String(format: "%.0f cm", DepthColormap.near * 100))
+            }
+            .font(.caption2.monospacedDigit())
+            .frame(width: 220)
+        }
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var distanceReadout: some View {
@@ -102,12 +149,26 @@ struct ContentView: View {
     }
 
     private func summaryCard(_ s: ScanSummary) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Scan saved").font(.headline)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Scan saved").font(.headline)
+                Spacer()
+                Button { capture.lastSummary = nil } label: { Image(systemName: "xmark.circle.fill") }
+                    .foregroundStyle(.secondary)
+            }
             Text(String(format: "%d frames in %.0f s • %.0f° turned • depth locked %.0f%%",
                         s.frames, s.seconds, s.degrees, s.depthLockFraction * 100))
                 .font(.subheadline.monospacedDigit())
             Text(verdict(s)).font(.subheadline).foregroundStyle(.secondary)
+            if let url = capture.lastSessionURL {
+                Button { model = ModelItem(scan: url) } label: {
+                    Label("Build 3D model", systemImage: "cube.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
@@ -119,7 +180,7 @@ struct ContentView: View {
         if s.frames < 60 { return "Very short: aim for two full loops (about 40 s)." }
         if s.depthLockFraction < 0.8 { return "Lost the head often: stay 25–45 cm away." }
         if mode == .orbit && s.degrees < 600 { return "Less than two loops: some of the head may be missing." }
-        return "Looks complete. Share it from Scans to reconstruct on the Mac."
+        return "Looks complete."
     }
 
     private var controls: some View {

@@ -10,7 +10,9 @@ KinectFusion-style pipeline tracks the camera, fuses frames into a signed-distan
 extracts a closed, printable mesh.
 
 ```
-ios/                 SwiftUI capture app (XcodeGen spec in ios/project.yml)
+ios/Facer/           SwiftUI app "Facer" (XcodeGen spec in ios/project.yml; formerly HeadScan)
+ios/Fusion/          Metal port of the pipeline (fusion + meshing), used by the app and FacerFuse
+ios/FacerFuse/       macOS CLI running ios/Fusion on a session, to compare with Python
 python/headscan/     reconstruction library
   session.py         session folder reader/writer (format: docs/FORMAT.md)
   filters.py         per-pixel depth kernels (numba)
@@ -37,8 +39,8 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requi
 .venv/bin/python scripts/reconstruct.py SESSION_DIR_OR_ZIP --out out/NAME
 .venv/bin/python scripts/check_gravity.py SESSION_DIR_OR_ZIP out/NAME/poses.json
 
-cd ios && xcodegen && open HeadScan.xcodeproj     # needs: brew install xcodegen
-xcodebuild test -project HeadScan.xcodeproj -scheme HeadScan \
+cd ios && xcodegen && open Facer.xcodeproj        # needs: brew install xcodegen
+xcodebuild test -project Facer.xcodeproj -scheme Facer \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 ```
 
@@ -57,11 +59,14 @@ lives in `ios/Config/Local.xcconfig` (gitignored).
 * The session format is versioned (`"version": 1`). If you change it, bump the version and keep
   the reader able to load version 1.
 * Kernels in filters.py / tsdf.py / icp.py are written as explicit per-element loops on purpose:
-  they are the reference for a Metal port. Keep them that way rather than vectorising.
+  they are the reference for the Metal port in ios/Fusion. Keep them that way rather than
+  vectorising, and when you change one, change its Metal twin and re-check with facerfuse +
+  scripts/evaluate_outputs.py (ios/README.md has the numbers to match).
 
 ## Things that are unverified (check before trusting)
 
-* All Swift code: compiles and passes unit tests, but has never run on a phone.
+* On-device fusion (ios/Fusion): matches Python on the Mac GPU and in the Simulator; speed and
+  memory on the phone's GPU not yet measured.
 * `camera_from_device` in SessionWriter.swift (IMU axes -> camera axes): now derived from the
   rotation coordinator; confirm on the first real scan with check_gravity.py.
 * Apple distortion lookup-table handling in distortion.py.

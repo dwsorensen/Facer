@@ -35,9 +35,10 @@ struct FrameInfo {
 }
 
 enum FusionError: Error, CustomStringConvertible {
-    case noMetal, shader(String), emptyFirstFrame
+    case noMetal, shader(String), emptyFirstFrame, message(String)
     var description: String {
         switch self {
+        case .message(let s): return s
         case .noMetal: return "No Metal GPU available"
         case .shader(let s): return "Shader: \(s)"
         case .emptyFirstFrame: return "The first frame has no depth in range (15–80 cm)"

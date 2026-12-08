@@ -67,6 +67,7 @@ final class CaptureController: NSObject, ObservableObject {
     private var rawCount = 0
     private var uiThrottle = 0
     private var depthViewOn = false
+    private var depthStyle = DepthStyle(rawValue: UserDefaults.standard.string(forKey: "depthStyle") ?? "") ?? .turbo
     private var display = DepthDisplay(angle: 90, mirrored: true)
     private var orientationHint: OrientationHint?
     private var snapshotRequest: ((DepthSnapshot?) -> Void)?
@@ -84,14 +85,14 @@ final class CaptureController: NSObject, ObservableObject {
         case .notDetermined:
             sessionQueue.suspend()
             AVCaptureDevice.requestAccess(for: .video) { granted in
-                if !granted { self.setStatus("Camera access is off. Turn it on in Settings › HeadScan.") }
+                if !granted { self.setStatus("Camera access is off. Turn it on in Settings › Facer.") }
                 self.sessionQueue.resume()
             }
             sessionQueue.async {
                 if AVCaptureDevice.authorizationStatus(for: .video) == .authorized { self.configureAndRun() }
             }
         default:
-            setStatus("Camera access is off. Turn it on in Settings › HeadScan.")
+            setStatus("Camera access is off. Turn it on in Settings › Facer.")
         }
     }
 
@@ -214,6 +215,10 @@ final class CaptureController: NSObject, ObservableObject {
 
     // MARK: UI hooks
 
+    func setDepthStyle(_ style: DepthStyle) {
+        dataQueue.async { self.depthStyle = style }
+    }
+
     func setDepthView(_ on: Bool) {
         dataQueue.async {
             self.depthViewOn = on
@@ -326,7 +331,7 @@ extension CaptureController: AVCaptureDataOutputSynchronizerDelegate {
 
         uiThrottle += 1
         if depthViewOn, uiThrottle % 3 == 0 {
-            let img = DepthColormap.image(depth.depthDataMap, display: display)
+            let img = DepthColormap.image(depth.depthDataMap, display: display, style: depthStyle)
             DispatchQueue.main.async { self.depthImage = img }
         }
         if uiThrottle % 5 == 0 {

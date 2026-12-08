@@ -438,3 +438,38 @@ extension FusedMesh {
         return n.map { simd_length($0) > 0 ? simd_normalize($0) : SIMD3(0, 1, 0) }
     }
 }
+
+// MARK: - reading back
+
+extension FusedMesh {
+    /// Reads a PLY written by plyData() (and only that layout).
+    init?(ply d: Data, cutHeight: Double, up: SIMD3<Double>) {
+        guard let end = d.range(of: Data("end_header\n".utf8)),
+              let header = String(data: d.subdata(in: 0..<end.lowerBound), encoding: .utf8) else { return nil }
+        var nv = 0, nf = 0
+        for line in header.split(separator: "\n") {
+            let w = line.split(separator: " ")
+            if w.count == 3, w[0] == "element" { if w[1] == "vertex" { nv = Int(w[2]) ?? 0 } else if w[1] == "face" { nf = Int(w[2]) ?? 0 } }
+        }
+        let start = end.upperBound
+        guard nv > 0, nf > 0, d.count - start >= nv * 16 + nf * 13 else { return nil }
+        var v = [SIMD3<Float>](repeating: .zero, count: nv), c = [Float](repeating: 0, count: nv)
+        var f = [SIMD3<UInt32>](repeating: .zero, count: nf)
+        d.withUnsafeBytes { raw in
+            let base = raw.baseAddress! + start
+            func fl(_ o: Int) -> Float { Float(bitPattern: UInt32(littleEndian: (base + o).loadUnaligned(as: UInt32.self))) }
+            for i in 0..<nv {
+                let o = i * 16
+                v[i] = SIMD3(fl(o), fl(o + 4), fl(o + 8))
+                c[i] = fl(o + 12)
+            }
+            let fb = base + nv * 16
+            for i in 0..<nf {
+                let o = i * 13 + 1
+                func ix(_ k: Int) -> UInt32 { UInt32(bitPattern: Int32(littleEndian: (fb + o + 4 * k).loadUnaligned(as: Int32.self))) }
+                f[i] = SIMD3(ix(0), ix(1), ix(2))
+            }
+        }
+        self.init(vertices: v, faces: f, confidence: c, cutHeight: cutHeight, up: up)
+    }
+}
