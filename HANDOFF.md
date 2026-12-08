@@ -105,7 +105,7 @@ and what to do next, for Daniel and for Claude Code on the Mac.
 | uint16 depth in 0.1 mm steps | Simple to write from Swift, finer than float16 (0.24 mm steps at 25 to 50 cm). |
 | Buffers in native sensor orientation | Nothing gets rotated, so nothing gets rotated wrong. The portrait grip is just a 90° camera roll in the poses. |
 | KinectFusion-style pipeline | Frame-to-model tracking (each frame aligned to a ray-cast of everything fused so far) limits drift without a separate loop-closure stage; every heavy step is a per-voxel or per-pixel kernel that ports directly to Metal. |
-| Closed mesh by "unseen = solid" | Voxels the camera proved empty stay empty, observed surfaces stay as measured, everything never seen counts as solid. Holes (hair dropouts, under the chin) close with the tightest shape consistent with what was seen, and the result is always watertight. A flat cut 25 cm below the crown makes the base. |
+| Closed mesh by "enclosed = solid" (python/headscan/closing.py) | Observed surfaces stay as measured; space proved empty (weight ≥ 2, i.e. ≥ 4 frames: one mis-tracked frame can carve through a head) stays empty. Unobserved space is solid only where ≥ 60% of 26 rays from it (on 4.5 mm cells, out to 25 cm) hit observed surface before empty space or the volume edge; the hit fraction is interpolated so the closed-over part is smooth. Until 2026-12-07 everything never seen was solid, which on a scan with "exclude beyond" 40 cm put the head inside a 480 mm box. A flat cut below the crown makes the base. Measured: synthetic skin RMS 0.109 → 0.110 mm; Python vs Metal on the same real volume, median 0.03 mm, p99 0.8 mm. |
 
 ## How the pipeline works
 

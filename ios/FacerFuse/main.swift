@@ -59,7 +59,9 @@ do {
     let s = try FusionSession(root: root)
     let n = min(s.frames.count, maxFrames)
     print("\(s.frames.count) frames in \(root.path), fusing \(n)")
-    let eng = try FusionEngine(intrinsics: s.intrinsics, remap: s.remap, params: python ? .pythonReference : FusionParams())
+    var params = python ? FusionParams.pythonReference : FusionParams()
+    if !python, let z = s.maxDepth { params.zMax = z }   // as recorded ("exclude beyond")
+    let eng = try FusionEngine(intrinsics: s.intrinsics, remap: s.remap, params: params)
     print("GPU: \(eng.device.name), volume \(eng.dims.x) x \(eng.dims.y) x \(eng.dims.z)")
     var tRead = 0.0, tFuse = 0.0
     for i in 0..<n {

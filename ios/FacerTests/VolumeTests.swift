@@ -15,7 +15,10 @@ final class FakeVolume: FusedVolume {
     let trunc = 0.012
     let up = SIMD3<Double>(0, 1, 0)
 
-    init() throws {
+    /// frontOnly: as seen by a camera far away on -z with nothing beyond z = 0.1 m observed.
+    /// Each column is empty up to the first surface, observed within `trunc` behind it, and never
+    /// seen after that (the scan that put the head in a box).
+    init(frontOnly: Bool = false) throws {
         device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let n = SIMD3<Int32>(120, 125, 120)
         dims = n
@@ -34,6 +37,16 @@ final class FakeVolume: FusedVolume {
             T[idx] = Float(max(-1, min(1, d / trunc)))
             W[idx] = 10
         } } }
+        guard frontOnly else { return }
+        for i in 0..<Int(n.x) { for j in 0..<Int(n.y) {
+            var behind = false
+            for k in 0..<Int(n.z) {
+                let idx = (i * Int(n.y) + j) * Int(n.z) + k
+                let z = origin.z + (Double(k) + 0.5) * voxel
+                if T[idx] <= -1 { behind = true }
+                if behind || z > 0.1 { W[idx] = 0; T[idx] = 1 }
+            }
+        } }
     }
 }
 
@@ -53,6 +66,17 @@ final class VolumeTests: XCTestCase {
         let back = try StoredVolume(data: StoredVolume.encode(v), device: v.device)
         let stored = try XCTUnwrap(back.extractMesh(s))
         XCTAssertEqual(Double(stored.faces.count), Double(live.faces.count), accuracy: Double(live.faces.count) * 0.01)
+    }
+
+    func testUnseenSpaceOutsideTheHeadStaysEmpty() throws {
+        // Before the enclosure test every never-seen voxel was solid: this gave a 480 mm box.
+        let v = try FakeVolume(frontOnly: true)
+        let m = try XCTUnwrap(v.extractMesh(MeshSettings()))
+        var lo = SIMD3<Float>(repeating: .infinity), hi = -lo
+        for p in m.vertices { lo = simd_min(lo, p); hi = simd_max(hi, p) }
+        let size = (hi - lo) * 1000
+        XCTAssertLessThan(size.x, 420, "wider than the shoulders (mm): \(size)")
+        XCTAssertLessThan(size.z, 300, "deeper than the body (mm): \(size)")
     }
 
     func testPresetsAreDistinctAndRecognised() {

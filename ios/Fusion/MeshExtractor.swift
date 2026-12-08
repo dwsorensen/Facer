@@ -77,6 +77,15 @@ extension FusionEngine: FusedVolume {
     var trunc: Double { params.trunc }
 }
 
+/// Constants of the closing rule; python/headscan/closing.py has the reasoning.
+enum Closing {
+    static let cellMetres = 0.0045
+    static let maxDistance = 0.25
+    static let enclosedFraction: Float = 0.6
+    static let freeWeight: Float = 2.0      // empty space counts as observed from this weight
+    static func cellFactor(_ voxel: Double) -> Int { max(1, Int((cellMetres / voxel).rounded())) }
+}
+
 extension FusedVolume {
     func extractMesh(_ settings: MeshSettings = MeshSettings(), minWeight: Float = 0.5) -> FusedMesh? {
         let nx = Int(dims.x), ny = Int(dims.y), nz = Int(dims.z)
@@ -128,7 +137,7 @@ extension FusedVolume {
         return FusedMesh(vertices: mesh.vertices, faces: mesh.faces, confidence: c, cutHeight: cut, up: upN)
     }
 
-    /// mesh.closed_field on the GPU: unseen -> solid, Gaussian-blurred (fully where data is thin,
+    /// mesh.closed_field on the GPU: unobserved -> solid where enclosed (Closing), Gaussian-blurred (fully where data is thin,
     /// by 1 - keep elsewhere), cut plane.
     private func closedField(cut: Double, minWeight: Float, sigmaVox: Double, keep: Float) -> MTLBuffer? {
         let nx = Int(dims.x), ny = Int(dims.y), nz = Int(dims.z)
@@ -147,20 +156,41 @@ extension FusedVolume {
         let sum = taps.reduce(0, +)
         taps = taps.map { $0 / sum }
 
-        var mw = minWeight
-        var n = UInt32(nv)
+        // which unobserved space is enclosed (closing.py): cells of ~4.5 mm, rays out to 25 cm
+        let f = Closing.cellFactor(voxel)
+        let cx = (nx + f - 1) / f, cy = (ny + f - 1) / f, cz = (nz + f - 1) / f
+        guard let C = device.makeBuffer(length: cx * cy * cz, options: .storageModePrivate),
+              let H = device.makeBuffer(length: cx * cy * cz * 4, options: .storageModePrivate) else { return nil }
+        let grid = MTLSize(width: nz, height: ny, depth: nx)
+        let cgrid = MTLSize(width: cz, height: cy, depth: cx)
+        let tg = MTLSize(width: 32, height: 4, depth: 1)
+        var dimsF = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), Int32(f))
+        var mwfw = SIMD2<Float>(minWeight, Closing.freeWeight)
+        var cdims = SIMD4<Int32>(Int32(cx), Int32(cy), Int32(cz), Int32((Closing.maxDistance / (Double(f) * voxel)).rounded()))
+        var mwfwFrac = SIMD4<Float>(minWeight, Closing.freeWeight, Closing.enclosedFraction, 0)
+
+        let ec = cb.makeComputeCommandEncoder()!
+        ec.setComputePipelineState(pipe("classify_cells"))
+        ec.setBuffer(tsdf, offset: 0, index: 0); ec.setBuffer(weight, offset: 0, index: 1); ec.setBuffer(C, offset: 0, index: 2)
+        ec.setBytes(&dimsF, length: 16, index: 3); ec.setBytes(&mwfw, length: 8, index: 4)
+        ec.dispatchThreads(cgrid, threadsPerThreadgroup: tg)
+        ec.endEncoding()
+        let ee = cb.makeComputeCommandEncoder()!
+        ee.setComputePipelineState(pipe("enclosed_cells"))
+        ee.setBuffer(C, offset: 0, index: 0); ee.setBuffer(H, offset: 0, index: 1)
+        ee.setBytes(&cdims, length: 16, index: 2)
+        ee.dispatchThreads(cgrid, threadsPerThreadgroup: tg)
+        ee.endEncoding()
         let e0 = cb.makeComputeCommandEncoder()!
-        let p0 = pipe("closed_init")
-        e0.setComputePipelineState(p0)
+        e0.setComputePipelineState(pipe("closed_init"))
         e0.setBuffer(tsdf, offset: 0, index: 0); e0.setBuffer(weight, offset: 0, index: 1); e0.setBuffer(F, offset: 0, index: 2)
-        e0.setBytes(&mw, length: 4, index: 3); e0.setBytes(&n, length: 4, index: 4)
-        e0.dispatchThreads(MTLSize(width: nv, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        e0.setBuffer(H, offset: 0, index: 3)
+        e0.setBytes(&dimsF, length: 16, index: 4); e0.setBytes(&mwfwFrac, length: 16, index: 5)
+        e0.dispatchThreads(grid, threadsPerThreadgroup: tg)
         e0.endEncoding()
 
         let blur = pipe("blur_axis")
         var r = Int32(radius)
-        let grid = MTLSize(width: nz, height: ny, depth: nx)
-        let tg = MTLSize(width: 32, height: 4, depth: 1)
         for (axis, (src, dst)) in [(F, A), (A, B), (B, A)].enumerated() {
             var da = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), Int32(axis))
             let e = cb.makeComputeCommandEncoder()!
@@ -183,6 +213,7 @@ extension FusedVolume {
         e2.setBuffer(B, offset: 0, index: 3)
         e2.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 4); e2.setBytes(&upCut, length: 16, index: 5)
         e2.setBytes(&kp, length: 4, index: 6)
+        e2.setBuffer(tsdf, offset: 0, index: 7); e2.setBytes(&mwfw, length: 8, index: 8)
         e2.dispatchThreads(grid, threadsPerThreadgroup: tg)
         e2.endEncoding()
         cb.commit()

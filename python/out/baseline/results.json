@@ -2,52 +2,52 @@
   "variant": "baseline",
   "description": "assumed TrueDepth noise, 2 deg per frame, two loops, geometry-only tracking",
   "frames": 380,
-  "seconds_tracking_and_fusion": 86.6,
-  "seconds_meshing": 4.1,
-  "seconds_per_frame": 0.228,
+  "seconds_tracking_and_fusion": 36.5,
+  "seconds_meshing": 2.2,
+  "seconds_per_frame": 0.096,
   "tracking_lost_frames": 0,
-  "drift_max_mm": 1.666,
+  "drift_max_mm": 1.544,
   "drift_final_mm": 0.721,
-  "rot_drift_max_deg": 0.26,
+  "rot_drift_max_deg": 0.257,
   "surface_error_mm": {
     "skin (observed)": {
-      "rms": 0.109,
+      "rms": 0.11,
       "mean": 0.08,
       "median": 0.065,
-      "p95": 0.195,
-      "max": 1.815,
-      "n": 104661
+      "p95": 0.196,
+      "max": 1.685,
+      "n": 104246
     },
     "hair (observed)": {
-      "rms": 0.157,
+      "rms": 0.156,
       "mean": 0.125,
-      "median": 0.108,
+      "median": 0.106,
       "p95": 0.301,
-      "max": 0.848,
-      "n": 77771
+      "max": 0.884,
+      "n": 78770
     },
     "hole-filled": {
-      "rms": 2.271,
-      "mean": 1.706,
-      "median": 1.348,
-      "p95": 5.268,
-      "max": 7.607,
-      "n": 5544
+      "rms": 2.319,
+      "mean": 1.632,
+      "median": 0.936,
+      "p95": 5.208,
+      "max": 5.855,
+      "n": 4985
     }
   },
   "skin_error_after_rigid_align_mm": {
-    "rms": 0.112,
-    "mean": 0.075,
-    "median": 0.053,
-    "p95": 0.216,
-    "max": 1.775,
-    "n": 52372
+    "rms": 0.093,
+    "mean": 0.062,
+    "median": 0.045,
+    "p95": 0.16,
+    "max": 1.687,
+    "n": 51937
   },
-  "skin_signed_bias_mm": 0.009,
-  "hole_filled_area_fraction": 0.0295,
-  "completeness_within_1mm": 0.9798,
-  "completeness_within_2mm": 0.9908,
+  "skin_signed_bias_mm": 0.008,
+  "hole_filled_area_fraction": 0.0265,
+  "completeness_within_1mm": 0.9832,
+  "completeness_within_2mm": 0.9895,
   "watertight": true,
-  "mesh_triangles": 186040,
-  "mesh_volume_cm3": 4116.9
+  "mesh_triangles": 185284,
+  "mesh_volume_cm3": 4106.0
 }

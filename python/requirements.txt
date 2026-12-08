@@ -5,3 +5,4 @@ scikit-image>=0.22
 trimesh>=4.0
 matplotlib>=3.8
 open3d>=0.18   # only for rendering synthetic frames and for evaluation distances
+lz4            # reading the app's volume.bin

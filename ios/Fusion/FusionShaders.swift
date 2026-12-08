@@ -322,11 +322,89 @@ kernel void icp_accumulate(device const float4* Vc [[buffer(0)]], device const f
 
 // ---------------------------------------------------------------- closed field (mesh.closed_field)
 
+// Which unobserved space is inside the head (python/headscan/closing.py). A voxel is observed if
+// its weight >= min_w, and for empty space (tsdf >= 0.99) also >= free_w. Cells of f^3 voxels:
+// 0 unseen, 1 free (confidently empty), 2 hit (surface or inside); index (a*cy + b)*cz + c.
+
+inline bool observed(float t, float w, float min_w, float free_w) {
+    return w >= min_w && (t < 0.99f || w >= free_w);
+}
+
+kernel void classify_cells(device const float* tsdf [[buffer(0)]], device const float* wgt [[buffer(1)]],
+                           device uchar* C [[buffer(2)]], constant int4& dims_f [[buffer(3)]],
+                           constant float2& mw_fw [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
+    int nx = dims_f.x, ny = dims_f.y, nz = dims_f.z, f = dims_f.w;
+    int cx = (nx + f - 1) / f, cy = (ny + f - 1) / f, cz = (nz + f - 1) / f;
+    int c = g.x, b = g.y, a = g.z;
+    if (a >= cx || b >= cy || c >= cz) return;
+    uchar state = 0;
+    for (int i = a * f; i < min(a * f + f, nx); i++)
+        for (int j = b * f; j < min(b * f + f, ny); j++)
+            for (int k = c * f; k < min(c * f + f, nz); k++) {
+                uint idx = (uint(i) * uint(ny) + uint(j)) * uint(nz) + uint(k);
+                float w = wgt[idx];
+                if (w >= mw_fw.x) {
+                    float t = tsdf[idx];
+                    if (t < 0.5f) state = 2;
+                    else if (t >= 0.99f && w >= mw_fw.y && state == 0) state = 1;
+                }
+            }
+    C[(uint(a) * uint(cy) + uint(b)) * uint(cz) + uint(c)] = state;
+}
+
+// Fraction of the 26 grid directions along which an unseen cell reaches a hit cell before a free
+// cell, the volume edge or max_steps cells. Hit cells 1, free cells 0.
+kernel void enclosed_cells(device const uchar* C [[buffer(0)]], device float* H [[buffer(1)]],
+                           constant int4& cdims_steps [[buffer(2)]], uint3 g [[thread_position_in_grid]]) {
+    int cx = cdims_steps.x, cy = cdims_steps.y, cz = cdims_steps.z, steps = cdims_steps.w;
+    int c = g.x, b = g.y, a = g.z;
+    if (a >= cx || b >= cy || c >= cz) return;
+    uint ci = (uint(a) * uint(cy) + uint(b)) * uint(cz) + uint(c);
+    uchar own = C[ci];
+    if (own != 0) { H[ci] = own == 2 ? 1.0f : 0.0f; return; }
+    int hits = 0;
+    for (int dx = -1; dx <= 1; dx++)
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dz = -1; dz <= 1; dz++) {
+                if (dx == 0 && dy == 0 && dz == 0) continue;
+                float3 d = normalize(float3(dx, dy, dz));
+                for (int s = 1; s <= steps; s++) {
+                    int qa = int(floor(float(a) + float(s) * d.x + 0.5f));
+                    int qb = int(floor(float(b) + float(s) * d.y + 0.5f));
+                    int qc = int(floor(float(c) + float(s) * d.z + 0.5f));
+                    if (qa < 0 || qa >= cx || qb < 0 || qb >= cy || qc < 0 || qc >= cz) break;
+                    uchar st = C[(uint(qa) * uint(cy) + uint(qb)) * uint(cz) + uint(qc)];
+                    if (st == 2) { hits++; break; }
+                    if (st == 1) break;
+                }
+            }
+    H[ci] = float(hits) / 26.0f;
+}
+
+// Observed voxels keep their distance; unobserved ones get the hit fraction, interpolated
+// trilinearly from cell centres, mapped to -1 (enclosed) .. +1 with zero at `frac`.
 kernel void closed_init(device const float* tsdf [[buffer(0)]], device const float* wgt [[buffer(1)]],
-                        device float* F [[buffer(2)]], constant float& min_w [[buffer(3)]],
-                        constant uint& n [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
-    if (gid >= n) return;
-    F[gid] = wgt[gid] >= min_w ? tsdf[gid] : -1.0f;
+                        device float* F [[buffer(2)]], device const float* H [[buffer(3)]],
+                        constant int4& dims_f [[buffer(4)]], constant float4& mw_fw_frac [[buffer(5)]],
+                        uint3 g [[thread_position_in_grid]]) {
+    int nx = dims_f.x, ny = dims_f.y, nz = dims_f.z, f = dims_f.w;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    float t = tsdf[i];
+    if (observed(t, wgt[i], mw_fw_frac.x, mw_fw_frac.y)) { F[i] = t; return; }
+    int cx = (nx + f - 1) / f, cy = (ny + f - 1) / f, cz = (nz + f - 1) / f;
+    float3 p = (float3(x, y, z) + 0.5f) / float(f) - 0.5f;
+    int3 p0 = clamp(int3(floor(p)), int3(0), int3(cx, cy, cz) - 1);
+    int3 p1 = min(p0 + 1, int3(cx, cy, cz) - 1);
+    float3 tt = clamp(p - float3(p0), 0.0f, 1.0f);
+    #define HC(A, B, Cc) H[(uint(A) * uint(cy) + uint(B)) * uint(cz) + uint(Cc)]
+    float h = ((HC(p0.x, p0.y, p0.z) * (1 - tt.z) + HC(p0.x, p0.y, p1.z) * tt.z) * (1 - tt.y)
+             + (HC(p0.x, p1.y, p0.z) * (1 - tt.z) + HC(p0.x, p1.y, p1.z) * tt.z) * tt.y) * (1 - tt.x)
+            + ((HC(p1.x, p0.y, p0.z) * (1 - tt.z) + HC(p1.x, p0.y, p1.z) * tt.z) * (1 - tt.y)
+             + (HC(p1.x, p1.y, p0.z) * (1 - tt.z) + HC(p1.x, p1.y, p1.z) * tt.z) * tt.y) * tt.x;
+    #undef HC
+    F[i] = clamp((mw_fw_frac.z - h) / 0.15f, -1.0f, 1.0f);
 }
 
 // 1-D Gaussian along one axis with scipy's 'reflect' boundary (d c b a | a b c d | d c b a).
@@ -354,13 +432,14 @@ kernel void blur_axis(device const float* in [[buffer(0)]], device float* out [[
 kernel void blend_cut(device const float* F [[buffer(0)]], device const float* Fb [[buffer(1)]],
                       device const float* wgt [[buffer(2)]], device float* out [[buffer(3)]],
                       constant VolP& vp [[buffer(4)]], constant float4& up_cut [[buffer(5)]],
-                      constant float& keep [[buffer(6)]], uint3 g [[thread_position_in_grid]]) {
+                      constant float& keep [[buffer(6)]], device const float* tsdf [[buffer(7)]],
+                      constant float2& mw_fw [[buffer(8)]], uint3 g [[thread_position_in_grid]]) {
     // keep = 1: blurred only where data is thin (mesh.py); keep = 0: blurred everywhere
     int nx = vp.dims.x, ny = vp.dims.y, nz = vp.dims.z;
     int z = g.x, y = g.y, x = g.z;
     if (x >= nx || y >= ny || z >= nz) return;
     uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
-    float conf = clamp(wgt[i] / 4.0f, 0.0f, 1.0f) * keep;
+    float conf = observed(tsdf[i], wgt[i], mw_fw.x, mw_fw.y) ? clamp(wgt[i] / 4.0f, 0.0f, 1.0f) * keep : 0.0f;
     float f = conf * F[i] + (1.0f - conf) * Fb[i];
     float3 ctr = vp.origin_voxel.xyz + (float3(x, y, z) + 0.5f) * vp.origin_voxel.w;
     float h = dot(ctr, up_cut.xyz);

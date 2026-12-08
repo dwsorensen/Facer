@@ -17,14 +17,17 @@ from .tsdf import TSDFVolume
 
 
 def closed_field(vol: TSDFVolume, up, cut_height, min_weight=0.5, fill_blur_vox=1.5):
-    """Signed field (negative inside) with unseen space solid and everything below the cut empty."""
+    """Signed field (negative inside): never-seen space is solid only where the observed
+    surface encloses it (closing.py), and everything below the cut is empty."""
+    from .closing import observed, unseen_field
+
     F = vol.tsdf.copy()
-    seen = vol.weight >= min_weight
-    F[~seen] = -1.0
+    seen = observed(vol.tsdf, vol.weight, min_weight)
+    F[~seen] = unseen_field(vol.tsdf, vol.weight, vol.voxel, min_weight)[~seen]
     # smooth only where data is thin, so fills are not staircased but observed detail is kept
     if fill_blur_vox > 0:
         Fb = gaussian_filter(F, fill_blur_vox)
-        conf = np.clip(vol.weight / 4.0, 0, 1)
+        conf = np.where(seen, np.clip(vol.weight / 4.0, 0, 1), 0.0)
         F = conf * F + (1 - conf) * Fb
     # cut plane: positive (empty) below cut_height measured along `up`
     ax = [(vol.origin[a] + (np.arange(vol.dims[a], dtype=np.float32) + 0.5) * vol.voxel) * up[a] for a in range(3)]
