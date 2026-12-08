@@ -5,12 +5,13 @@
 //     depth/000000.u16   little-endian UInt16, row-major, sensor orientation, 0.1 mm units, 0 = no data
 //     color/000000.jpg   BGRA frame from the same instant, same orientation
 //
-// UNTESTED: written without a compiler.
+// Compiles; not yet run on a device.
 
 import AVFoundation
 import CoreImage
 import ImageIO
 import UIKit
+import simd
 
 final class SessionWriter {
     let root: URL
@@ -22,8 +23,10 @@ final class SessionWriter {
     private let ci = CIContext()
     private let mode: String
     private let depthScale: Float = 1e-4   // metres per count
+    private let orientation: OrientationHint?
+    private let gravityAtStart: SIMD3<Double>?
 
-    init(mode: String) throws {
+    init(mode: String, orientation: OrientationHint? = nil, gravityAtStart: SIMD3<Double>? = nil) throws {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyyMMdd-HHmmss"
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -33,6 +36,8 @@ final class SessionWriter {
                                                     withIntermediateDirectories: true)
         }
         self.mode = mode
+        self.orientation = orientation
+        self.gravityAtStart = gravityAtStart
     }
 
     /// Called on the capture data queue. Copies what it needs and does file I/O on its own queue.
@@ -53,7 +58,7 @@ final class SessionWriter {
         if color != nil { entry["color"] = colorName }
         if let m = motion {
             entry["gravity_device"] = [m.gravity.x, m.gravity.y, m.gravity.z]
-            entry["attitude_device_wxyz"] = [m.quaternion.w, m.quaternion.x, m.quaternion.y, m.quaternion.z]
+            entry["attitude_device_wxyz"] = [m.quaternion.real, m.quaternion.imag.x, m.quaternion.imag.y, m.quaternion.imag.z]
             entry["rotation_rate_device"] = [m.rotationRate.x, m.rotationRate.y, m.rotationRate.z]
             entry["imu_t"] = m.t
         }
@@ -75,6 +80,14 @@ final class SessionWriter {
     }
 
     func finish(completion: @escaping (URL?, Error?) -> Void) {
+        let cfd = SessionWriter.cameraFromDevice(orientation, gravity: gravityAtStart)
+        var orientationJSON: Any = NSNull()
+        if let o = orientation {
+            var d: [String: Any] = ["capture_rotation_deg": o.captureAngle, "preview_rotation_deg": o.previewAngle,
+                                    "preview_mirrored": o.previewMirrored]
+            if let g = gravityAtStart { d["gravity_device_at_start"] = [g.x, g.y, g.z] }
+            orientationJSON = d
+        }
         let meta: [String: Any] = [
             "format": "headscan-session",
             "version": 1,
@@ -88,12 +101,14 @@ final class SessionWriter {
             "intrinsics": calibration?["intrinsics"] ?? NSNull(),
             "lens_distortion": calibration?["lens_distortion"] ?? NSNull(),
             "calibration_raw": calibration?["raw"] ?? NSNull(),
-            // UNVERIFIED GUESS: rotation taking CoreMotion device axes (x right, y toward the top of
-            // the phone, z out of the screen) into the front camera's native buffer axes (x along a
-            // buffer row, y down the rows, z forward out of the screen). It assumes the front
-            // buffer is upright when the phone is landscape with its top edge to the user's right.
-            // Check it on the device with python/scripts/check_gravity.py (see HANDOFF.md).
-            "camera_from_device": [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            // Rotation taking CoreMotion device axes (x right, y toward the top of the phone, z out of
+            // the screen) into the front camera's native buffer axes (x along a buffer row, y down
+            // the rows, z forward out of the screen). Derived from the rotation coordinator when
+            // the phone was upright at the start; otherwise the old guess. Check it with
+            // python/scripts/check_gravity.py on the first real scan.
+            "camera_from_device": cfd.matrix,
+            "camera_from_device_source": cfd.source,
+            "orientation_hint": orientationJSON,
             "frames": frames,
         ]
         let root = self.root
@@ -109,6 +124,34 @@ final class SessionWriter {
     }
 
     // MARK: helpers
+
+    static let guessedCameraFromDevice: [[Double]] = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+
+    /// camera_from_device from the rotation coordinator's horizon-level capture angle: the
+    /// clockwise rotation (degrees) that makes the unmirrored buffer upright for the phone's
+    /// current physical orientation. Only trusted when gravity says the phone was upright
+    /// (portrait or upside-down portrait), so the angle can be referred to portrait.
+    ///
+    /// Derivation: in portrait, world-up is device +y. Rotating the raw buffer clockwise by the
+    /// portrait angle a makes it upright, so device +y appears in the raw buffer as image-up
+    /// rotated counter-clockwise by a. The front camera looks along device +z, so
+    /// z_cam = z_dev, and y_cam = z_cam x x_cam completes the frame. For a = 90 this gives the
+    /// old guess [[0,-1,0],[1,0,0],[0,0,1]].
+    static func cameraFromDevice(_ o: OrientationHint?, gravity: SIMD3<Double>?) -> (matrix: [[Double]], source: String) {
+        guard let o, let g = gravity, simd_length(g) > 0.5 else { return (guessedCameraFromDevice, "default-guess") }
+        let gy = g.y / simd_length(g)
+        let portraitAngle: Int
+        if gy < -0.7 { portraitAngle = o.captureAngle }                 // upright portrait
+        else if gy > 0.7 { portraitAngle = o.captureAngle - 180 }       // upside-down portrait
+        else { return (guessedCameraFromDevice, "default-guess (phone not upright at start)") }
+        switch ((portraitAngle % 360) + 360) % 360 {
+        case 0: return ([[-1, 0, 0], [0, -1, 0], [0, 0, 1]], "rotation-coordinator")
+        case 90: return ([[0, -1, 0], [1, 0, 0], [0, 0, 1]], "rotation-coordinator")
+        case 180: return ([[1, 0, 0], [0, 1, 0], [0, 0, 1]], "rotation-coordinator")
+        case 270: return ([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], "rotation-coordinator")
+        default: return (guessedCameraFromDevice, "default-guess (angle not a multiple of 90)")
+        }
+    }
 
     /// Float32 metres -> UInt16 counts of `scale` metres; NaN, <= 0 or out of range -> 0.
     static func quantize(_ buf: CVPixelBuffer, scale: Float) -> [UInt16] {

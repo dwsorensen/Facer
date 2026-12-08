@@ -1,0 +1,13 @@
+// Shared build settings for the HeadScan app target.
+// Personal signing settings go in Config/Local.xcconfig (gitignored), for example:
+//
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   PRODUCT_BUNDLE_IDENTIFIER = com.yourname.headscan
+//
+// Find your team ID in Xcode › Settings › Accounts, or leave it out and pick the team under
+// Signing & Capabilities (that choice is lost the next time xcodegen runs).
+
+PRODUCT_BUNDLE_IDENTIFIER = com.example.headscan
+CODE_SIGN_STYLE = Automatic
+
+#include? "Local.xcconfig"

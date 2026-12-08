@@ -1,10 +1,10 @@
 // Device motion at 100 Hz, kept in a short ring buffer so each depth frame can be paired
 // with the nearest IMU sample.
 //
-// UNTESTED. Timestamps: CMDeviceMotion.timestamp and the capture timestamps
-// (CMTimeGetSeconds of AVCaptureSynchronizedDepthData.timestamp) should both count seconds of
-// host time since boot. Verify by logging both for a few frames; if they differ by a constant,
-// convert with CMSyncConvertTime(_, from: session.synchronizationClock, to: CMClockGetHostTimeClock()).
+// Timestamps: CMDeviceMotion.timestamp counts seconds of host time since boot. CaptureController
+// converts capture timestamps from the session's synchronization clock to the host clock before
+// pairing. Not yet checked on a device: compare `t` and `imu_t` in session.json (they should
+// differ by at most ~5 ms, half the 100 Hz sample spacing).
 
 import CoreMotion
 import simd
@@ -14,6 +14,11 @@ struct MotionSample {
     var gravity: SIMD3<Double>          // device axes, units of g, points down
     var quaternion: simd_quatd          // CoreMotion attitude (gravity-aligned reference, arbitrary heading)
     var rotationRate: SIMD3<Double>     // rad/s, device axes
+    /// Signed rotation about the vertical since start(), in degrees: the integral of the gyro
+    /// rate projected on gravity. Needs no attitude-quaternion convention and no magnetometer.
+    var yawDegrees: Double = 0
+    /// Rotation rate about the vertical, degrees per second (signed).
+    var yawRate: Double = 0
 }
 
 final class MotionRecorder {
@@ -22,6 +27,8 @@ final class MotionRecorder {
     private let lock = NSLock()
     private var ring: [MotionSample] = []
     private let capacity = 400
+    private var yaw = 0.0
+    private var lastT: Double?
 
     func start() {
         guard manager.isDeviceMotionAvailable else { return }
@@ -30,11 +37,16 @@ final class MotionRecorder {
         manager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: queue) { [weak self] m, _ in
             guard let self, let m else { return }
             let q = m.attitude.quaternion
-            let s = MotionSample(t: m.timestamp,
-                                 gravity: SIMD3(m.gravity.x, m.gravity.y, m.gravity.z),
-                                 quaternion: simd_quatd(ix: q.x, iy: q.y, iz: q.z, r: q.w),
-                                 rotationRate: SIMD3(m.rotationRate.x, m.rotationRate.y, m.rotationRate.z))
+            let g = SIMD3(m.gravity.x, m.gravity.y, m.gravity.z)
+            let w = SIMD3(m.rotationRate.x, m.rotationRate.y, m.rotationRate.z)
+            let gn = simd_length(g)
+            let rate = gn > 0.5 ? -simd_dot(w, g / gn) * 180 / .pi : 0   // positive = counter-clockwise seen from above
             self.lock.lock()
+            if let lt = self.lastT { self.yaw += rate * min(max(m.timestamp - lt, 0), 0.05) }
+            self.lastT = m.timestamp
+            let s = MotionSample(t: m.timestamp, gravity: g,
+                                 quaternion: simd_quatd(ix: q.x, iy: q.y, iz: q.z, r: q.w),
+                                 rotationRate: w, yawDegrees: self.yaw, yawRate: rate)
             self.ring.append(s)
             if self.ring.count > self.capacity { self.ring.removeFirst(self.ring.count - self.capacity) }
             self.lock.unlock()
@@ -42,6 +54,12 @@ final class MotionRecorder {
     }
 
     func stop() { manager.stopDeviceMotionUpdates() }
+
+    func latest() -> MotionSample? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ring.last
+    }
 
     func nearest(to t: Double) -> MotionSample? {
         lock.lock()

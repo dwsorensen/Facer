@@ -1,7 +1,9 @@
 # Scan session format (version 1)
 
 One folder per scan. The iPhone app writes it to `Documents/Scans/<yyyyMMdd-HHmmss>/` (visible in
-the Files app and in Finder › iPhone › Files › HeadScan). The synthetic generator writes the same
+the Files app and in Finder › iPhone › Files › HeadScan). The app's Scans screen can also share a
+scan as `<name>.zip` (the folder at the top level of the zip); `reconstruct.py` and
+`check_gravity.py` accept the zip directly. The synthetic generator writes the same
 layout. `python/headscan/session.py` reads it.
 
 ```
@@ -59,7 +61,7 @@ Why uint16 and not float16: float16 has only 10 mantissa bits, so at 0.25 to 0.5
   "frames": [
     {
       "index": 0,
-      "t": 12345.678,                       // capture timestamp, seconds (host clock)
+      "t": 12345.678,                       // capture timestamp converted to the host clock, seconds
       "depth": "depth/000000.u16",
       "color": "color/000000.jpg",          // optional
       "gravity_device": [gx, gy, gz],       // CMDeviceMotion.gravity, units of g

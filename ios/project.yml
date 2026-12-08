@@ -1,5 +1,5 @@
 # XcodeGen spec. On the Mac:  brew install xcodegen && cd ios && xcodegen
-# then open HeadScan.xcodeproj, pick your team under Signing, plug in the phone, Run.
+# then open HeadScan.xcodeproj, plug in the phone, Run. Signing: see Config/Base.xcconfig.
 name: HeadScan
 options:
   bundleIdPrefix: com.example
@@ -22,10 +22,27 @@ targets:
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIApplicationSupportsIndirectInputEvents: true
+    configFiles:                                         # bundle id + team: Config/Local.xcconfig
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.headscan   # change to your own reverse-DNS id
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        CODE_SIGN_STYLE: Automatic
-        # DEVELOPMENT_TEAM: XXXXXXXXXX                     # or pick the team in Xcode
+  HeadScanTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [HeadScanTests]
+    dependencies:
+      - target: HeadScan
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+schemes:
+  HeadScan:
+    build:
+      targets:
+        HeadScan: all
+    test:
+      targets: [HeadScanTests]

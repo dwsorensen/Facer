@@ -1,5 +1,31 @@
 # Handoff: HeadScan prototype
 
+## Update, Dec 7 2026 (Mac session, Xcode 27.2, no phone connected)
+
+* **The app compiles and runs in the Simulator.** One compile error fixed (quaternion fields).
+  5 Swift unit tests pass. Screens checked in the Simulator with a synthetic scan copied into the
+  app. Still **never run on a phone**: nothing involving TrueDepth or the motion sensors has
+  executed.
+* **New in the app:** live depth view (false colour, same orientation as the preview), a
+  "3D selfie" (one depth frame as a coloured mesh you can turn, with grey-clay mode and PLY
+  export), a Scans screen (view a scan's middle frame in 3D, zip and AirDrop it, delete), a
+  progress ring and a post-scan summary card.
+* **Capture fixes:** asks for camera permission before configuring; converts capture
+  timestamps from the session's synchronization clock to the host clock (CoreMotion's clock);
+  orbit progress now integrates gyro rate projected on gravity instead of a heading from the
+  attitude quaternion (whose convention was unverified); `camera_from_device` is now derived
+  from `AVCaptureDevice.RotationCoordinator` when the phone is upright at the start of a
+  recording, which settles the up/down ambiguity check_gravity.py cannot (see FORMAT.md).
+* **Mac side:** `reconstruct.py` and `check_gravity.py` take the AirDropped `.zip` directly.
+  Python 3.12 venv in `python/.venv` (open3d has no 3.14 wheels). The baseline benchmark
+  reproduces on an M-series Mac: skin RMS 0.109 mm, drift 1.54 mm, **0.089 s/frame** (2.6×
+  faster than the Linux box).
+* **Signing:** `ios/Config/Local.xcconfig` (gitignored) holds the team and bundle id; a signed
+  device build succeeded with the free Personal Team. See ios/README.md, "What to check on the
+  first run".
+
+The next steps below still apply from step 2 on.
+
 Written Dec 5 2026 in a Linux cloud session (no Mac, no phone). This is the state of the work
 and what to do next, for Daniel and for Claude Code on the Mac.
 
@@ -141,8 +167,8 @@ At about 0.2 s per frame on 4 CPU cores, a phone GPU should manage 15 frames per
 
 ## Next steps (in priority order)
 
-1. **Build the app and fix compile errors.** `brew install xcodegen; cd ios; xcodegen`, set the
-   signing team, run on the phone.
+1. ~~Build the app and fix compile errors.~~ Done Dec 7; run it on the phone and work through
+   ios/README.md "What to check on the first run".
 2. **First captures of something rigid** (a mannequin head, a football, a box) to validate the
    plumbing before scanning a person: `python3 scripts/reconstruct.py <session> --out out/x`,
    look at `preview.png`, then `scripts/check_gravity.py` to confirm or correct

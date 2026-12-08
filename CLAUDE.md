@@ -30,17 +30,21 @@ docs/FORMAT.md       the contract between the app and the pipeline
 
 ```sh
 cd python
-pip install -r requirements.txt          # numpy scipy numba scikit-image trimesh matplotlib open3d
-python3 -m pytest -q tests               # ~5 s
-python3 scripts/demo.py                  # synthetic benchmark, ~2 min, writes out/baseline/
-python3 scripts/demo.py --all            # all variants + out/SUMMARY.md, ~12 min
-python3 scripts/reconstruct.py SESSION_DIR --out out/NAME     # real or synthetic session
-python3 scripts/check_gravity.py SESSION_DIR out/NAME/poses.json
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt pytest
+.venv/bin/python -m pytest -q tests               # ~2 s
+.venv/bin/python scripts/demo.py                  # synthetic benchmark, ~1 min on the Mac, writes out/baseline/
+.venv/bin/python scripts/demo.py --all            # all variants + out/SUMMARY.md
+.venv/bin/python scripts/reconstruct.py SESSION_DIR_OR_ZIP --out out/NAME
+.venv/bin/python scripts/check_gravity.py SESSION_DIR_OR_ZIP out/NAME/poses.json
 
-cd ios && xcodegen && open HeadScan.xcodeproj                 # needs: brew install xcodegen
+cd ios && xcodegen && open HeadScan.xcodeproj     # needs: brew install xcodegen
+xcodebuild test -project HeadScan.xcodeproj -scheme HeadScan \
+  -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 ```
 
-On Linux, open3d needs `libegl1 libgl1` from apt. On macOS pip wheels are self-contained.
+Use Python 3.12 (open3d has no 3.13/3.14 wheels). On Linux, open3d needs `libegl1 libgl1` from
+apt. The .xcodeproj and Info.plist are generated: edit `ios/project.yml`, not them. Signing
+lives in `ios/Config/Local.xcconfig` (gitignored).
 
 ## Conventions (don't break these silently)
 
@@ -57,10 +61,12 @@ On Linux, open3d needs `libegl1 libgl1` from apt. On macOS pip wheels are self-c
 
 ## Things that are unverified (check before trusting)
 
-* All Swift code: never compiled. Marked `UNTESTED` / `UNVERIFIED` inline.
-* `camera_from_device` in SessionWriter.swift (IMU axes -> camera axes): use check_gravity.py.
+* All Swift code: compiles and passes unit tests, but has never run on a phone.
+* `camera_from_device` in SessionWriter.swift (IMU axes -> camera axes): now derived from the
+  rotation coordinator; confirm on the first real scan with check_gravity.py.
 * Apple distortion lookup-table handling in distortion.py.
-* IMU vs capture timestamps being on the same clock.
+* IMU vs capture timestamps being on the same clock (now converted explicitly; compare `t` and
+  `imu_t` in a real session.json).
 * The sensor noise numbers in synth/sensor.py are assumptions, not measurements.
 
 ## Working style

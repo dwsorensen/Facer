@@ -5,12 +5,12 @@
 //                a warning buzz when depth disappears entirely
 //   * pace:      a light haptic tick every 10 degrees of progress (orbit mode) or every
 //                second (swivel mode, as a metronome for the person turning)
-//   * speed:     "slower" when turning faster than ~35 degrees per second
+//   * speed:     "slower" when turning about the vertical faster than ~35 degrees per second
 //   * progress:  "quarter", "halfway", "three quarters", then the instruction for the
 //                second, higher loop, then "done"
 //
 // Orbit mode: the operator walks around a seated subject, phone in portrait, screen to the
-// subject. Progress comes from the phone's heading (gyro).
+// subject. Progress comes from the phone's net rotation about the vertical (gyro).
 // Swivel mode: phone on a tripod, subject turns slowly on a swivel chair; the phone does not
 // move, so progress is timed (one turn per `swivelSecondsPerTurn`).
 //
@@ -39,8 +39,9 @@ final class ScanGuide {
     private let warn = UINotificationFeedbackGenerator()
     private var lastSaid: [String: Double] = [:]
     private var startTime: Double?
-    private var lastHeading: Double?
-    private var progressDegrees = 0.0
+    private var yawStart: Double?
+    /// Degrees of the scan done so far (read on the capture queue).
+    private(set) var progressDegrees = 0.0
     private var lastTickDegrees = 0.0
     private var lastTickTime = 0.0
     private var announced = Set<Int>()
@@ -57,7 +58,8 @@ final class ScanGuide {
         self.mode = mode
         active = true
         startTime = nil
-        lastHeading = nil
+        yawStart = nil
+        lastTickTime = 0
         progressDegrees = 0
         lastTickDegrees = 0
         announced = []
@@ -88,20 +90,12 @@ final class ScanGuide {
         switch mode {
         case .orbit:
             guard let m = motion else { return }
-            // heading of the camera's viewing direction projected onto the horizontal plane.
-            // Robust with the phone upright (Euler yaw is not). Either quaternion convention gives
-            // the same |change| for a rotation about the vertical.
-            let fwd = m.quaternion.act(SIMD3<Double>(0, 0, 1))
-            let heading = atan2(fwd.y, fwd.x) * 180 / .pi
-            if let last = lastHeading {
-                var d = heading - last
-                if d > 180 { d -= 360 }
-                if d < -180 { d += 360 }
-                progressDegrees += abs(d)
-            }
-            lastHeading = heading
-            let rate = simd_length(m.rotationRate) * 180 / .pi
-            if rate > maxDegreesPerSecond { say("Slower", key: "fast", every: 2.5, time: time) }
+            // Progress = net rotation about the vertical since the start, from the gyro projected
+            // on gravity (MotionRecorder.yawDegrees). Walking once around the head turns the
+            // phone 360 degrees. Hand wobble back and forth cancels instead of adding up.
+            if yawStart == nil { yawStart = m.yawDegrees }
+            progressDegrees = abs(m.yawDegrees - (yawStart ?? m.yawDegrees))
+            if abs(m.yawRate) > maxDegreesPerSecond { say("Slower", key: "fast", every: 2.5, time: time) }
             if progressDegrees - lastTickDegrees >= 10 {
                 lastTickDegrees = progressDegrees
                 haptic()
@@ -109,6 +103,7 @@ final class ScanGuide {
             announce(progress: progressDegrees / 360.0, time: time)
         case .swivel:
             let elapsed = time - (startTime ?? time)
+            progressDegrees = elapsed / swivelSecondsPerTurn * 360
             if time - lastTickTime >= 1.0 {
                 lastTickTime = time
                 haptic()
