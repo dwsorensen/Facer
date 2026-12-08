@@ -68,13 +68,16 @@ def main():
     ap.add_argument("--voxel-mm", type=float, default=1.5)
     ap.add_argument("--use-imu", action="store_true", help="use the gyro as a rotation prior")
     ap.add_argument("--neck-cut-cm", type=float, default=25.0, help="flat base this far below the crown")
-    ap.add_argument("--z-max", type=float, default=0.8, help="ignore depth beyond this (metres)")
+    ap.add_argument("--z-max", type=float, default=None,
+                    help="ignore depth beyond this (metres); default: the app's max_depth_m, else 0.8")
     a = ap.parse_args()
     a.session = resolve_session_path(os.path.expanduser(a.session))
     out = a.out or os.path.join("out", os.path.basename(os.path.normpath(a.session)))
     os.makedirs(out, exist_ok=True)
 
     sess = Session.load(a.session)
+    if a.z_max is None:
+        a.z_max = float(sess.meta.get("max_depth_m") or 0.8)
     p = Params(frame_step=a.frame_step, max_frames=a.max_frames, voxel=a.voxel_mm / 1000,
                volume_size=round(0.384 / (a.voxel_mm / 1000)) * a.voxel_mm / 1000,
                use_imu=a.use_imu, z_max=a.z_max)

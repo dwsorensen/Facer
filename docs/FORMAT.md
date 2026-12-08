@@ -14,7 +14,12 @@ layout. `python/headscan/session.py` reads it.
   model/               optional, written by the app's on-device fusion; readers ignore it
     head.stl           binary STL, millimetres, print frame (z up, base at z = 0, centred in x/y)
     head.ply           binary PLY, world frame, metres, per-vertex float "confidence" (0 = filled in)
-    info.json          triangles, size, hole-filled %, timing, up vector, cut height
+    info.json          triangles, size, hole-filled %, timing, up vector, cut height, mesh settings
+    volume.bin         the fused volume, for re-meshing with other settings: "FCRV", uint32 header
+                       length, JSON header (dims, origin, voxel, trunc, up), then Apple LZ4 frames of
+                       int8 distance/trunc*127 (all voxels) followed by uint8 weight*4 (all voxels),
+                       voxel index (i * ny + j) * nz + k
+    thumb.jpg          small render for the scan list
 ```
 
 ## Depth files
@@ -41,7 +46,9 @@ Why uint16 and not float16: float16 has only 10 mantissa bits, so at 0.25 to 0.5
   "created": "2026-12-05T15:04:05Z",
   "device": "iPhone16,1",
   "system": "26.1",
-  "scan_mode": "orbit" | "swivel",
+  "scan_mode": "orbit",             // older sessions may say "swivel"; nothing reads it
+  "max_depth_m": 0.8,               // optional: the app's "exclude beyond" distance while recording;
+                                    // reconstruct.py uses it as --z-max when that isn't given
   "depth": {"width": 640, "height": 480, "scale_m": 0.0001, "filtered": false,
             "orientation": "sensor-native"},
 

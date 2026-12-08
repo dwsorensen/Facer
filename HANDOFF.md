@@ -1,5 +1,36 @@
 # Handoff: Facer (formerly HeadScan) prototype
 
+## Update, Dec 7 2026 night: live fusion, model editor, display themes
+
+* **Live fusion.** While recording, each saved frame also goes to the GPU fusion
+  (`Facer/LiveFusion.swift`); the main frame shows the model so far, ray-cast from the phone's
+  pose (clay, blue where seen only once or twice; amber edge = tracking lost). On stop the
+  volume is meshed and saved and the model opens. If the GPU falls 3 frames behind, frames are
+  skipped for the live model only; *Rebuild from All Frames* uses every saved frame. **Not yet
+  run on the phone**: frame rate, heat and memory (~280 MB volume + ~420 MB while meshing) are
+  unmeasured.
+* **Taller and wider volume** (480 × 510 × 480 mm, 320 × 340 × 320 voxels) so shoulders fit.
+  `facerfuse --python` keeps Python's 384 mm cube and 25 cm cut for comparisons: still skin RMS
+  0.108 mm, max drift 1.59 mm on synth_baseline.
+* **Model editor** (*Adjust*): base cut 15–44 cm below the crown (default 28, was 25 and fixed)
+  and smoothing (presets Crisp/Natural/Smooth/Soft, or radius, strength, Taubin polish, filled
+  areas). It re-meshes `model/volume.bin` (8-bit, LZ4, 12–15 MB; 0.2 s to save and load on the
+  Mac) and saves; the last settings become the default for new scans.
+* **Exclude beyond** (••• on the main screen, 25–100 cm): applies to the depth view, live fusion
+  and rebuilds; saved as `max_depth_m`, which reconstruct.py now uses as `--z-max`.
+* **Display themes**: Night, Topo, Heat, Arctic, Ember, Miami, Paper besides the four colour
+  scales, with rendered swatches.
+* **Viewer lighting**: procedural studio environment light, soft key with soft shadows, rim
+  light and screen-space ambient occlusion (`Fusion/ModelScene.swift`, shared with
+  `facerfuse --views`, which renders front, ¾, both profiles, back and top: all read clearly on
+  synth_baseline).
+* **Scan modes removed**: the app is walk-around only (the swivel mode's timed progress is gone).
+* UI: camera-style main screen with the latest model's thumbnail, a thumbnail grid for Scans,
+  a full-screen viewer with a glass toolbar.
+
+Next: run a scan on the phone and check the live view keeps up (Xcode's GPU report, or count
+skipped frames in the console: "live fusion skipped N frames"); then head-only tracking.
+
 ## Update, Dec 7 2026 evening: on-device fusion, renamed to Facer
 
 * **The app runs on the phone** (iPhone 15 Pro) and made a first real scan (20261207-204403, a
@@ -152,10 +183,10 @@ All in `ios/HeadScan/`, **never compiled**. What it should do:
 * Every 2nd frame (15 per second) saved as `depth/NNNNNN.u16` + `color/NNNNNN.jpg`, with
   `session.json` holding intrinsics scaled to the depth buffer, Apple's distortion lookup tables,
   and per-frame gravity, attitude and rotation rate from CoreMotion at 100 Hz.
-* Two modes: **walk around** (progress from the phone's heading) and **swivel chair** (phone on a
-  tripod, timed progress, 24 s per turn).
+* Walk-around scanning, progress from the phone's heading (a swivel-chair mode with timed
+  progress existed until Dec 7 night and was removed).
 * Cues: "Closer"/"Back" outside 25 to 45 cm; a buzz when the head is lost; a haptic tick every
-  10° (or every second); "Slower" above 35°/s; spoken quarter marks; instructions for the second,
+  10°; "Slower" above 35°/s; spoken quarter marks; instructions for the second,
   higher loop; "All done".
 * Files reach the Mac through Finder file sharing (`UIFileSharingEnabled`).
 
@@ -207,8 +238,8 @@ At about 0.2 s per frame on 4 CPU cores, a phone GPU should manage 15 frames per
 6. **Tracking robustness:** add a colour term (hair and skin texture constrain the back-of-head
    rotation), keep shoulders in view, try ARKit face tracking as a pose prior while the face is
    visible, add relocalisation after tracking loss, and loop closure if real drift needs it.
-7. **On-device fusion in Metal**: done after capture (Dec 7, `ios/Fusion`); next make it live
-   during capture for coverage feedback.
+7. **On-device fusion in Metal**: done, and live during capture (Dec 7). Next: coverage
+   feedback from the live volume ("missed the left ear").
 8. **Print prep:** hollowing with a wall thickness, scale-to-size, 3MF export, optional colour
    texture from the saved JPEGs.
 

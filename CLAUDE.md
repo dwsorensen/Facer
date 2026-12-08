@@ -5,7 +5,7 @@ Guidance for Claude Code working in this repo. Read HANDOFF.md first for status 
 ## What this is
 
 An iPhone head scanner for 3D printing: the iPhone 15 Pro's front TrueDepth camera records depth
-frames while the phone circles a seated person (or the person turns on a swivel chair); a
+frames while the phone circles a seated person; a
 KinectFusion-style pipeline tracks the camera, fuses frames into a signed-distance volume and
 extracts a closed, printable mesh.
 
