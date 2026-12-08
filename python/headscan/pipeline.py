@@ -37,6 +37,13 @@ class Params:
     use_imu: bool = False
     sigma_imu_deg: float = 0.5     # trust in the gyro's frame-to-frame rotation
     constant_velocity: bool = True
+    # Plausibility gate: a frame whose tracked pose moves the head centre (in camera coordinates)
+    # by more than gate_move from where constant velocity puts it, or turns by more than
+    # gate_rot_deg from the prediction, is a false lock (ICP converged on the wrong surface):
+    # treat it as lost. On the two real scans genuine frames stay under 28 mm / 13 deg at 12 fps.
+    gate_move: float = 0.04
+    gate_rot_deg: float = 15.0
+    max_fuse_rms: float = 0.003    # tracked but fit worse than this: keep the pose, don't fuse
     frame_step: int = 1            # use every n-th frame
     max_frames: int | None = None
     head_center_offset: float = 0.08   # metres behind the first frame's face points
@@ -54,6 +61,15 @@ class Result:
     up: np.ndarray = None
     pivot: np.ndarray = None
     seconds: float = 0.0
+
+
+def plausible(T, T_pred, pivot, p: Params) -> bool:
+    """Whether a tracked pose is close enough to the constant-velocity prediction (see Params)."""
+    a = np.linalg.solve(T, np.r_[pivot, 1.0])[:3]
+    b = np.linalg.solve(T_pred, np.r_[pivot, 1.0])[:3]
+    D = T[:3, :3].T @ T_pred[:3, :3]
+    ang = np.degrees(np.arccos(np.clip((np.trace(D) - 1) / 2, -1, 1)))
+    return np.linalg.norm(a - b) <= p.gate_move and ang <= p.gate_rot_deg
 
 
 def gravity_aligned_frame(g_cam):
@@ -155,14 +171,20 @@ def reconstruct(sess: Session, p: Params | None = None, progress=None) -> Result
         T, info = track(meas, model, intrs, T_pred, T_prev, iters=p.iters, dist_thr=p.dist_thr,
                         R_prior=R_prior, sigma_prior_rad=np.radians(p.sigma_imu_deg) if R_prior is not None else None,
                         pivot=pivot)
+        if info.get("ok") and not plausible(T, T_pred, pivot, p):
+            info = dict(info, ok=False, gated=True)
         if not info.get("ok"):
-            T = T_pred  # tracking lost for this frame: keep the prediction and skip fusing it
+            # lost: hold the last good pose (not the extrapolation, which runs away) and don't
+            # fuse; the next frame is tracked from there, so it re-locks when the view returns
             infos.append(info)
-            poses.append(T)
-            T_prev = T
+            poses.append(T_prev.copy())
+            vel = np.eye(4)
             R_att_prev = R_att
             continue
-        vol.integrate(fuse, intr, T, subpix=p.subpix, angle_weight=p.angle_weight)
+        if info.get("rms", 0) <= p.max_fuse_rms:
+            vol.integrate(fuse, intr, T, subpix=p.subpix, angle_weight=p.angle_weight)
+        else:
+            info = dict(info, fused=False)
         vel = T @ np.linalg.inv(T_prev)
         T_prev = T
         R_att_prev = R_att

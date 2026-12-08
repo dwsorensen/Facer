@@ -57,3 +57,25 @@ def read_volume(path):
     vol = TSDFVolume(h["origin"], h["voxel"], dims, h["trunc"])
     vol.tsdf, vol.weight = tsdf, weight
     return vol, np.array(h["up"], float)
+
+
+def write_volume(path, vol, up):
+    """Write the app's volume.bin format (so facerfuse --remesh and the app can mesh a Python
+    volume). LZ4 as independent "bv41" blocks of 64 KiB, which Apple's decoder accepts."""
+    import lz4.block
+
+    t = np.clip(np.round(vol.tsdf * 127), -127, 127).astype(np.int8).ravel()
+    w = np.clip(np.round(vol.weight * 4), 0, 255).astype(np.uint8).ravel()
+    raw = t.tobytes() + w.tobytes()
+    out = [b"FCRV"]
+    h = json.dumps({"dims": [int(d) for d in vol.tsdf.shape], "origin": [float(x) for x in vol.origin],
+                    "voxel": float(vol.voxel), "trunc": float(vol.trunc), "up": [float(x) for x in up]}).encode()
+    out += [struct.pack("<I", len(h)), h]
+    step = 1 << 16
+    for p in range(0, len(raw), step):
+        chunk = raw[p:p + step]
+        c = lz4.block.compress(chunk, store_size=False)
+        out += [b"bv41", struct.pack("<II", len(chunk), len(c)), c]
+    out.append(b"bv4$")
+    with open(path, "wb") as f:
+        f.write(b"".join(out))

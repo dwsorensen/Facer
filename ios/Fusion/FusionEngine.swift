@@ -32,6 +32,12 @@ struct FusionParams {
     var edgeJump = 0.01               // ... unless the 4 pixels disagree by more (a depth edge: skipped)
     var angleWeight = true            // weight samples by cos(incidence) * (zRef / depth)^2
     var zRef = 0.35
+    /// Plausibility gate (pipeline.py plausible): a tracked pose that moves the head centre, in
+    /// camera coordinates, more than gateMove from the constant-velocity prediction or turns more
+    /// than gateRotDeg from it is a false lock: the frame counts as lost.
+    var gateMove = 0.04
+    var gateRotDeg = 15.0
+    var maxFuseRms = 0.003            // tracked but fit worse than this: keep the pose, don't fuse
 
     /// The Python pipeline's defaults (256^3 cube), for like-for-like comparisons.
     static var pythonReference: FusionParams {
@@ -64,7 +70,7 @@ struct IntrGPU { var fx, fy, cx, cy: Float; var w, h, p0, p1: Int32 }
 struct PoseGPU { var r0, r1, r2: SIMD4<Float> }
 struct VolGPU { var originVoxel: SIMD4<Float>; var dims: SIMD4<Int32>; var params: SIMD4<Float> }
 struct PrepGPU { var zmin, zmax, relJump: Float; var radius: Int32 }
-struct IcpGPU { var distThr, cosThr, huber: Float; var n: Int32; var pivot: SIMD4<Float> }
+struct IcpGPU { var distThr, cosThr, huber: Float; var n: Int32; var pivot: SIMD4<Float>; var roi: SIMD4<Float> }
 struct PriorGPU { var c_h0, e1_dh, up_scale, e3_alpha: SIMD4<Float>; var dims_nh: SIMD4<Int32>; var mw_fw_nt, origin_voxel: SIMD4<Float> }
 
 extension FusionIntrinsics {
@@ -106,6 +112,9 @@ final class FusionEngine {
     private(set) var infos: [FrameInfo] = []
     private(set) var up = SIMD3<Double>(0, 1, 0)
     private(set) var pivot = SIMD3<Double>(0, 0, 0)
+    /// Tracking uses only measured points within roi.w of roi.xyz (w = 0: all); see realign().
+    private var roi = SIMD4<Double>(0, 0, 0, 0)
+    private var trackPivot = SIMD3<Double>(0, 0, 0)
     private var tPrev = matrix_identity_double4x4
     private var velocity = matrix_identity_double4x4
 
@@ -325,7 +334,8 @@ final class FusionEngine {
         let groups = (n + 127) / 128
         var t = poseGPU(T), m = poseGPU(modelCW), kg = k.gpu
         var ip = IcpGPU(distThr: Float(distThr), cosThr: Float(params.cosThr), huber: Float(params.huber), n: Int32(n),
-                        pivot: SIMD4(Float(pivot.x), Float(pivot.y), Float(pivot.z), 0))
+                        pivot: SIMD4(Float(trackPivot.x), Float(trackPivot.y), Float(trackPivot.z), 0),
+                        roi: SIMD4(Float(roi.x), Float(roi.y), Float(roi.z), Float(roi.w)))
         run { cb in
             let e = cb.makeComputeCommandEncoder()!
             e.setComputePipelineState(pso["icp_accumulate"]!)
@@ -382,23 +392,17 @@ final class FusionEngine {
         velocity = matrix_identity_double4x4
     }
 
-    /// Track and fuse one more frame. Returns what the tracker found.
-    @discardableResult
-    func add(depth raw: [Float]) -> FrameInfo {
-        let tPred = velocity * tPrev
-        run { cb in
-            encodePrepare(cb, raw: raw)
-            encodePyramid(cb)
-            encodeRaycast(cb, pose: tPrev)
-        }
-        var T = tPred
-        let modelCW = tPrev.inverse
+    /// Point-to-plane ICP of the prepared frame (encodePrepare + encodePyramid) against the
+    /// model ray-cast from modelPose (encodeRaycast), coarse to fine.
+    private func icp(from initial: simd_double4x4, modelPose: simd_double4x4, distThr: [Double]) -> (simd_double4x4, FrameInfo) {
+        var T = initial
+        let modelCW = modelPose.inverse
         var info = FrameInfo(ok: true, pairs: 0, rmsMetres: 0)
         let s2 = params.sigmaData * params.sigmaData
         // levels are stored fine -> coarse; iterate coarse -> fine
         outer: for (step, l) in (0..<levelIntr.count).reversed().enumerated() {
             for _ in 0..<params.iters[step] {
-                let acc = icpSums(level: l, T: T, modelCW: modelCW, distThr: params.distThr[step])
+                let acc = icpSums(level: l, T: T, modelCW: modelCW, distThr: distThr[step])
                 let n = acc[28]
                 if n < 50 {
                     info = FrameInfo(ok: false, pairs: Int(n), rmsMetres: 0)
@@ -416,22 +420,85 @@ final class FusionEngine {
                 }
                 let dR = FusionMath.expSO3(SIMD3(xi[0], xi[1], xi[2]))
                 let R = dR * FusionMath.rotation(T)
-                let t = dR * (FusionMath.translation(T) - pivot) + pivot + SIMD3(xi[3], xi[4], xi[5])
+                let t = dR * (FusionMath.translation(T) - trackPivot) + trackPivot + SIMD3(xi[3], xi[4], xi[5])
                 T = FusionMath.pose(R, t)
                 info = FrameInfo(ok: true, pairs: Int(n), rmsMetres: (acc[27] / n).squareRoot())
                 if simd_length(SIMD3(xi[0], xi[1], xi[2])) < 1e-6 && simd_length(SIMD3(xi[3], xi[4], xi[5])) < 1e-6 { break }
             }
         }
+        return (T, info)
+    }
+
+    /// Second pass (python/headscan/refine.py): register a frame to the finished model using only
+    /// points within `radius` of the head centre `centre`, starting from `pose`. Nothing is fused.
+    func realign(depth raw: [Float], pose: simd_double4x4, centre: SIMD3<Double>, radius: Double,
+                 distThr: [Double] = [0.02, 0.012, 0.008]) -> (simd_double4x4, FrameInfo) {
+        run { cb in
+            encodePrepare(cb, raw: raw)
+            encodePyramid(cb)
+            encodeRaycast(cb, pose: pose)
+        }
+        trackPivot = centre
+        roi = SIMD4(centre.x, centre.y, centre.z, radius)
+        defer { roi = .zero }
+        var (T, info) = icp(from: pose, modelPose: pose, distThr: distThr)
+        if info.ok && !plausible(T, pose, centre) { info.ok = false }
+        return (info.ok ? T : pose, info)
+    }
+
+    /// For a volume placed by hand (a finer second-pass volume): set where it is.
+    func place(origin o: SIMD3<Double>, up u: SIMD3<Double>) {
+        reset()
+        origin = o
+        up = u
+        poses = []
+        infos = []
+    }
+
+    /// Fuse a frame at a known pose (no tracking).
+    func fuse(depth raw: [Float], pose: simd_double4x4) {
+        run { cb in
+            encodePrepare(cb, raw: raw)
+            encodeIntegrate(cb, pose: pose)
+        }
+        poses.append(pose)
+        infos.append(FrameInfo(ok: true, pairs: 0, rmsMetres: 0))
+    }
+
+    /// Track and fuse one more frame. Returns what the tracker found.
+    @discardableResult
+    func add(depth raw: [Float]) -> FrameInfo {
+        let tPred = velocity * tPrev
+        run { cb in
+            encodePrepare(cb, raw: raw)
+            encodePyramid(cb)
+            encodeRaycast(cb, pose: tPrev)
+        }
+        trackPivot = pivot
+        roi = .zero
+        var (T, info) = icp(from: tPred, modelPose: tPrev, distThr: params.distThr)
+        if info.ok && !plausible(T, tPred, pivot) { info.ok = false }
         if !info.ok {
-            T = tPred      // lost: keep the prediction and don't fuse this frame
+            // lost: hold the last good pose (the extrapolation runs away) and don't fuse; the
+            // next frame is tracked from there, so tracking re-locks when the view comes back
+            T = tPrev
+            velocity = matrix_identity_double4x4
         } else {
-            run { cb in encodeIntegrate(cb, pose: T) }
+            if info.rmsMetres <= params.maxFuseRms { run { cb in encodeIntegrate(cb, pose: T) } }
             velocity = T * tPrev.inverse
         }
         tPrev = T
         poses.append(T)
         infos.append(info)
         return info
+    }
+
+    /// pipeline.py plausible(): is T close enough to the prediction P (both world <- camera)?
+    func plausible(_ T: simd_double4x4, _ P: simd_double4x4, _ c: SIMD3<Double>) -> Bool {
+        let a = T.inverse * SIMD4(c, 1), b = P.inverse * SIMD4(c, 1)
+        let D = FusionMath.rotation(T).transpose * FusionMath.rotation(P)
+        let ang = acos(min(max((D[0][0] + D[1][1] + D[2][2] - 1) / 2, -1), 1)) * 180 / .pi
+        return simd_length(SIMD3(a.x - b.x, a.y - b.y, a.z - b.z)) <= params.gateMove && ang <= params.gateRotDeg
     }
 }
 

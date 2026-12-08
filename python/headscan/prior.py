@@ -328,10 +328,103 @@ def diffusion_steps(voxel, reach):
     return 1.0 / (1.0 + 6.0 * k), int(max(300, 20 * k)) // 2 * 2
 
 
-def fill_unobserved(F, seen, P, alpha=0.01, iters=300):
-    """F with unobserved voxels relaxed from the prior P (observed voxels fixed)."""
+RELAX_VOXEL = 0.0015   # the diffusion runs on a grid no finer than this (its length scale is 6 mm)
+FINE_STEPS = 32        # ... then this many steps at full resolution
+
+
+def relax_factor(voxel):
+    """How many fine voxels per side make one cell of the diffusion grid."""
+    return max(1, int(round(RELAX_VOXEL / voxel)))
+
+
+@njit(parallel=True, cache=True)
+def downsample_seen(F, seen, f, Fc, fixed):
+    """Cells of f^3 voxels: fixed where most voxels were observed, with their mean value."""
+    nx, ny, nz = F.shape
+    cx, cy, cz = Fc.shape
+    for a in prange(cx):
+        for b in range(cy):
+            for c in range(cz):
+                s = 0.0
+                n = 0
+                m = 0
+                for i in range(a * f, min(a * f + f, nx)):
+                    for j in range(b * f, min(b * f + f, ny)):
+                        for k in range(c * f, min(c * f + f, nz)):
+                            m += 1
+                            if seen[i, j, k]:
+                                s += F[i, j, k]
+                                n += 1
+                if 2 * n >= m:
+                    Fc[a, b, c] = s / n
+                    fixed[a, b, c] = True
+                else:
+                    fixed[a, b, c] = False
+
+
+@njit(parallel=True, cache=True)
+def upsample_unseen(F, seen, Fc, f):
+    """Unobserved voxels of F <- trilinear interpolation of the cell grid Fc (cell centres)."""
+    nx, ny, nz = F.shape
+    cx, cy, cz = Fc.shape
+    for i in prange(nx):
+        px = (i + 0.5) / f - 0.5
+        x0 = min(max(int(np.floor(px)), 0), cx - 1)
+        x1 = min(x0 + 1, cx - 1)
+        tx = min(max(px - x0, 0.0), 1.0)
+        for j in range(ny):
+            py = (j + 0.5) / f - 0.5
+            y0 = min(max(int(np.floor(py)), 0), cy - 1)
+            y1 = min(y0 + 1, cy - 1)
+            ty = min(max(py - y0, 0.0), 1.0)
+            for k in range(nz):
+                if seen[i, j, k]:
+                    continue
+                pz = (k + 0.5) / f - 0.5
+                z0 = min(max(int(np.floor(pz)), 0), cz - 1)
+                z1 = min(z0 + 1, cz - 1)
+                tz = min(max(pz - z0, 0.0), 1.0)
+                F[i, j, k] = (((Fc[x0, y0, z0] * (1 - tz) + Fc[x0, y0, z1] * tz) * (1 - ty)
+                               + (Fc[x0, y1, z0] * (1 - tz) + Fc[x0, y1, z1] * tz) * ty) * (1 - tx)
+                              + ((Fc[x1, y0, z0] * (1 - tz) + Fc[x1, y0, z1] * tz) * (1 - ty)
+                                 + (Fc[x1, y1, z0] * (1 - tz) + Fc[x1, y1, z1] * tz) * ty) * tx)
+
+
+def fill_prior(F, seen, origin, voxel, rm, scale, reach):
+    """F with its unobserved voxels filled from the radial map rm (radial_map()): the template
+    field relaxed from the observed data by screened diffusion with screening length `reach`.
+    On grids finer than RELAX_VOXEL the diffusion runs on cells of relax_factor() voxels and is
+    interpolated back (1280 Jacobi steps over 165 M voxels at 0.75 mm took 23 s on the Mac GPU;
+    the coarse grid needs 320 over 1/8 the cells)."""
+    nx, ny, nz = F.shape
+    f = relax_factor(voxel)
+    args = (rm["B"], rm["c"], rm["h0"], rm["dh"], rm["r"], scale)
+    if f == 1:
+        P = template_field(origin, voxel, nx, ny, nz, *args)
+        alpha, iters = diffusion_steps(voxel, reach)
+        return fill_unobserved(F, seen, P, alpha, iters)
+    cdims = (-(-nx // f), -(-ny // f), -(-nz // f))
+    h = voxel * f
+    Pc = template_field(origin, h, *cdims, *args)
+    Fc = Pc.copy()
+    fixed = np.zeros(cdims, bool)
+    downsample_seen(F, seen, f, Fc, fixed)
+    alpha, iters = diffusion_steps(h, reach)
+    Fc = fill_unobserved(Fc, fixed, Pc, alpha, iters)
+    out = F.copy()
+    upsample_unseen(out, seen, Fc, f)
+    # a few fine steps settle the seam between observed voxels and the interpolated cells
+    alpha, _ = diffusion_steps(voxel, reach)
+    Pf = template_field(origin, voxel, nx, ny, nz, *args)
+    return fill_unobserved(out, seen, Pf, alpha, FINE_STEPS, init=False)
+
+
+def fill_unobserved(F, seen, P, alpha=0.01, iters=300, init=True):
+    """F with unobserved voxels relaxed from the prior P (observed voxels fixed); init: start
+    the unobserved voxels from P (else from F)."""
     A = F.copy()
-    A[~seen] = P[~seen]
+    if init:
+        A[~seen] = P[~seen]
     Bf = np.empty_like(A)
     for _ in range(iters // 2):
         relax(A, P, seen, np.float32(alpha), Bf)

@@ -31,13 +31,10 @@ def closed_field(vol: TSDFVolume, up, cut_height, min_weight=0.5, fill_blur_vox=
     seen = observed(vol.tsdf, vol.weight, min_weight)
     rm = None
     if CLOSING["mode"] == "prior":
-        from .prior import diffusion_steps, fill_unobserved, radial_map, template_field
+        from .prior import fill_prior, radial_map
         rm = radial_map(vol, up, cut_height, min_weight, verbose=True)
     if rm is not None:
-        P = template_field(vol.origin, vol.voxel, *vol.tsdf.shape, rm["B"], rm["c"], rm["h0"], rm["dh"], rm["r"],
-                           vol.trunc * CLOSING["scale_trunc"])
-        alpha, iters = diffusion_steps(vol.voxel, CLOSING["reach"])
-        F = fill_unobserved(F, seen, P, alpha, iters)
+        F = fill_prior(F, seen, vol.origin, vol.voxel, rm, vol.trunc * CLOSING["scale_trunc"], CLOSING["reach"])
     else:
         F[~seen] = unseen_field(vol.tsdf, vol.weight, vol.voxel, min_weight)[~seen]
     # smooth only where data is thin, so fills are not staircased but observed detail is kept

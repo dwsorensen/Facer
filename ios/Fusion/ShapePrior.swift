@@ -38,6 +38,11 @@ enum ShapePrior {
     }
 
     /// (alpha, iterations) of the screened diffusion (prior.diffusion_steps).
+    /// prior.RELAX_VOXEL / relax_factor / FINE_STEPS: the diffusion runs on cells no finer than 1.5 mm.
+    static let relaxVoxel = 0.0015
+    static let fineSteps = 32
+    static func relaxFactor(voxel: Double) -> Int { max(1, Int((relaxVoxel / voxel).rounded(.toNearestOrEven))) }
+
     static func diffusionSteps(voxel: Double) -> (Float, Int) {
         let k = (reach / voxel) * (reach / voxel)
         return (Float(1 / (1 + 6 * k)), Int(max(300, 20 * k)) / 2 * 2)
@@ -47,6 +52,7 @@ enum ShapePrior {
     static func radialMap(T: UnsafePointer<Float>, W: UnsafePointer<Float>, dims: SIMD3<Int32>, origin: SIMD3<Double>,
                           voxel vs: Double, up upIn: SIMD3<Double>, top: Double, cutHeight: Double,
                           minWeight: Float, freeWeight: Float) -> RadialMap? {
+        let tStart = Date()
         let nx = Int(dims.x), ny = Int(dims.y), nz = Int(dims.z)
         let (e1, up, e3) = basis(upIn)
         // head_centre: median of the surface within 22 cm of the crown, put 11 cm below it
@@ -112,13 +118,19 @@ enum ShapePrior {
         for b in 0..<(nh * nt) where obs[b] { rObs[b] = min(rObs[b], rFree[b]) }
         let hs = (0..<nh).map { h0 + (Double($0) + 0.5) * dh }
         let ths = (0..<nt).map { (Double($0) + 0.5) / Double(nt) * 2 * .pi - .pi }
+        let tFit = Date()
         let q = fitTemplate(rObs, obs, hs, ths, topH: topH)
         let tpl = templateRadii(q, hs, ths)
+        let tFill = Date()
         let res = harmonicFill((0..<(nh * nt)).map { obs[$0] ? rObs[$0] - tpl[$0] : 0 }, obs, nh: nh, nt: nt, dh: dh,
                                iters: fillIterations, screen: 1 / (residualReach * residualReach))
         var r = [Float](repeating: 0, count: nh * nt)
         for b in 0..<(nh * nt) { r[b] = Float(min(tpl[b] + res[b], max(rFree[b] - 0.002, 0))) }
         for j in 0..<nt { r[(nh - 1) * nt + j] = 0 }
+        if ProcessInfo.processInfo.environment["FACER_TIMING"] != nil {
+            print(String(format: "  prior: scan+bins %.2f s, fit %.2f s, fill %.2f s", tFit.timeIntervalSince(tStart),
+                         tFill.timeIntervalSince(tFit), Date().timeIntervalSince(tFill)))
+        }
         return RadialMap(centre: c, e1: e1, up: up, e3: e3, h0: h0, dh: dh, nh: nh, nt: nt, r: r,
                          observedFraction: Double(obs.filter { $0 }.count) / Double(obs.count), skull: q)
     }

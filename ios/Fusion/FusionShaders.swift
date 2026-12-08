@@ -14,7 +14,7 @@ struct Intr { float fx; float fy; float cx; float cy; int w; int h; int p0; int 
 struct Pose { float4 r0; float4 r1; float4 r2; };           // rows of [R | t]
 struct VolP { float4 origin_voxel; int4 dims; float4 trunc_maxw_wobs_wfree; };
 struct PrepP { float zmin; float zmax; float rel_jump; int radius; };
-struct IcpP { float dist_thr; float cos_thr; float huber; int n; float4 pivot; };
+struct IcpP { float dist_thr; float cos_thr; float huber; int n; float4 pivot; float4 roi; };
 
 inline float3 xform(constant Pose& p, float3 v) {
     return float3(dot(p.r0.xyz, v) + p.r0.w, dot(p.r1.xyz, v) + p.r1.w, dot(p.r2.xyz, v) + p.r2.w);
@@ -313,6 +313,7 @@ kernel void icp_accumulate(device const float4* Vc [[buffer(0)]], device const f
             nw = rot(T, nc.xyz);
             float3 c = xform(model_cw, p);
             ok = c.z > 0.05f;
+            if (ip.roi.w > 0.0f) { float3 dd = p - ip.roi.xyz; ok = ok && dot(dd, dd) <= ip.roi.w * ip.roi.w; }   // head only
             if (ok) {
                 int uu = int(k.fx * c.x / c.z + k.cx + 0.5f);
                 int vv = int(k.fy * c.y / c.z + k.cy + 0.5f);
@@ -445,35 +446,136 @@ kernel void closed_init(device const float* tsdf [[buffer(0)]], device const flo
 
 struct PriorP { float4 c_h0; float4 e1_dh; float4 up_scale; float4 e3_alpha; int4 dims_nh; float4 mw_fw_nt; float4 origin_voxel; };
 
-kernel void prior_field(device const float* tsdf [[buffer(0)]], device const float* wgt [[buffer(1)]],
-                        device const float* R [[buffer(2)]], device float* F [[buffer(3)]], device float* P [[buffer(4)]],
-                        constant PriorP& pp [[buffer(5)]], uint3 g [[thread_position_in_grid]]) {
-    int nx = pp.dims_nh.x, ny = pp.dims_nh.y, nz = pp.dims_nh.z, nh = pp.dims_nh.w;
-    int nt = int(pp.mw_fw_nt.z);
-    int z = g.x, y = g.y, x = g.z;
-    if (x >= nx || y >= ny || z >= nz) return;
-    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+inline float prior_template(constant PriorP& pp, device const float* R, int x, int y, int z) {
+    int nh = pp.dims_nh.w, nt = int(pp.mw_fw_nt.z);
     float3 p = pp.origin_voxel.xyz + (float3(x, y, z) + 0.5f) * pp.origin_voxel.w - pp.c_h0.xyz;
     float lx = dot(pp.e1_dh.xyz, p), ly = dot(pp.up_scale.xyz, p), lz = dot(pp.e3_alpha.xyz, p);
     float fh = (ly - pp.c_h0.w) / pp.e1_dh.w - 0.5f;
-    float v;
-    if (fh > float(nh - 1)) {
-        v = 1.0f;
-    } else {
-        fh = max(fh, 0.0f);
-        float ft = (atan2(lx, lz) + M_PI_F) / (2.0f * M_PI_F) * float(nt) - 0.5f;
-        int i0 = int(floor(fh)), i1 = min(i0 + 1, nh - 1);
-        float th = fh - float(i0);
-        float j0f = floor(ft);
-        float tt = ft - j0f;
-        int j0 = ((int(j0f) % nt) + nt) % nt, j1 = (j0 + 1) % nt;
-        float r = (R[i0 * nt + j0] * (1 - tt) + R[i0 * nt + j1] * tt) * (1 - th)
-                + (R[i1 * nt + j0] * (1 - tt) + R[i1 * nt + j1] * tt) * th;
-        v = clamp((sqrt(lx * lx + lz * lz) - r) / pp.up_scale.w, -1.0f, 1.0f);
-    }
+    if (fh > float(nh - 1)) return 1.0f;
+    fh = max(fh, 0.0f);
+    float ft = (atan2(lx, lz) + M_PI_F) / (2.0f * M_PI_F) * float(nt) - 0.5f;
+    int i0 = int(floor(fh)), i1 = min(i0 + 1, nh - 1);
+    float th = fh - float(i0);
+    float j0f = floor(ft);
+    float tt = ft - j0f;
+    int j0 = ((int(j0f) % nt) + nt) % nt, j1 = (j0 + 1) % nt;
+    float r = (R[i0 * nt + j0] * (1 - tt) + R[i0 * nt + j1] * tt) * (1 - th)
+            + (R[i1 * nt + j0] * (1 - tt) + R[i1 * nt + j1] * tt) * th;
+    return clamp((sqrt(lx * lx + lz * lz) - r) / pp.up_scale.w, -1.0f, 1.0f);
+}
+
+kernel void prior_field(device const float* tsdf [[buffer(0)]], device const float* wgt [[buffer(1)]],
+                        device const float* R [[buffer(2)]], device float* F [[buffer(3)]], device float* P [[buffer(4)]],
+                        constant PriorP& pp [[buffer(5)]], uint3 g [[thread_position_in_grid]]) {
+    int nx = pp.dims_nh.x, ny = pp.dims_nh.y, nz = pp.dims_nh.z;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    float v = prior_template(pp, R, x, y, z);
     P[i] = v;
     float t = tsdf[i];
     F[i] = observed(t, wgt[i], pp.mw_fw_nt.x, pp.mw_fw_nt.y) ? t : v;
+}
+
+kernel void prior_template_grid(device const float* R [[buffer(2)]], device float* F [[buffer(3)]], device float* P [[buffer(4)]],
+                                constant PriorP& pp [[buffer(5)]], uint3 g [[thread_position_in_grid]]) {
+    int nx = pp.dims_nh.x, ny = pp.dims_nh.y, nz = pp.dims_nh.z;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    float v = prior_template(pp, R, x, y, z);
+    P[i] = v;
+    F[i] = v;
+}
+
+// On grids finer than prior.RELAX_VOXEL (prior.fill_prior): template on cells of f^3 voxels
+// (prior_field with the cell grid's PriorP writes it to P and F), cells most of whose voxels
+// were observed fixed at their mean (prior_down), relax_masked on the cells, interpolate back
+// into the unobserved voxels (prior_up), then a few full-resolution steps (prior_relax_tpl).
+kernel void prior_down(device const float* tsdf [[buffer(0)]], device const float* wgt [[buffer(1)]],
+                       device float* Fc [[buffer(2)]], device uchar* M [[buffer(3)]],
+                       constant int4& dims_f [[buffer(4)]], constant int4& cdims [[buffer(5)]],
+                       constant float2& mw_fw [[buffer(6)]], uint3 g [[thread_position_in_grid]]) {
+    int nx = dims_f.x, ny = dims_f.y, nz = dims_f.z, f = dims_f.w;
+    int c = g.x, b = g.y, a = g.z;
+    if (a >= cdims.x || b >= cdims.y || c >= cdims.z) return;
+    uint ci = (uint(a) * uint(cdims.y) + uint(b)) * uint(cdims.z) + uint(c);
+    float s = 0.0f;
+    int n = 0, m = 0;
+    for (int i = a * f; i < min(a * f + f, nx); i++)
+        for (int j = b * f; j < min(b * f + f, ny); j++)
+            for (int k = c * f; k < min(c * f + f, nz); k++) {
+                uint v = (uint(i) * uint(ny) + uint(j)) * uint(nz) + uint(k);
+                m++;
+                if (observed(tsdf[v], wgt[v], mw_fw.x, mw_fw.y)) { s += tsdf[v]; n++; }
+            }
+    if (2 * n >= m) { Fc[ci] = s / float(n); M[ci] = 1; } else { M[ci] = 0; }
+}
+
+kernel void relax_masked(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
+                         device const float* P [[buffer(2)]], device const uchar* M [[buffer(3)]],
+                         constant PriorP& pp [[buffer(5)]], uint3 g [[thread_position_in_grid]]) {
+    int nx = pp.dims_nh.x, ny = pp.dims_nh.y, nz = pp.dims_nh.z;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    if (M[i]) { dst[i] = src[i]; return; }
+    uint sx = uint(ny) * uint(nz), sy = uint(nz);
+    float s = 0.0f;
+    int n = 0;
+    if (x > 0) { s += src[i - sx]; n++; }
+    if (x < nx - 1) { s += src[i + sx]; n++; }
+    if (y > 0) { s += src[i - sy]; n++; }
+    if (y < ny - 1) { s += src[i + sy]; n++; }
+    if (z > 0) { s += src[i - 1]; n++; }
+    if (z < nz - 1) { s += src[i + 1]; n++; }
+    float a = pp.e3_alpha.w;
+    dst[i] = (1.0f - a) * s / float(n) + a * P[i];
+}
+
+kernel void prior_up(device const float* tsdf [[buffer(0)]], device const float* wgt [[buffer(1)]],
+                     device const float* Fc [[buffer(2)]], device float* F [[buffer(3)]],
+                     constant int4& dims_f [[buffer(4)]], constant int4& cdims [[buffer(5)]],
+                     constant float2& mw_fw [[buffer(6)]], uint3 g [[thread_position_in_grid]]) {
+    int nx = dims_f.x, ny = dims_f.y, nz = dims_f.z, f = dims_f.w;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    float t = tsdf[i];
+    if (observed(t, wgt[i], mw_fw.x, mw_fw.y)) { F[i] = t; return; }
+    int cx = cdims.x, cy = cdims.y, cz = cdims.z;
+    float3 p = (float3(x, y, z) + 0.5f) / float(f) - 0.5f;
+    int3 p0 = clamp(int3(floor(p)), int3(0), int3(cx, cy, cz) - 1);
+    int3 p1 = min(p0 + 1, int3(cx, cy, cz) - 1);
+    float3 tt = clamp(p - float3(p0), 0.0f, 1.0f);
+    #define FC(A, B, Cc) Fc[(uint(A) * uint(cy) + uint(B)) * uint(cz) + uint(Cc)]
+    F[i] = ((FC(p0.x, p0.y, p0.z) * (1 - tt.z) + FC(p0.x, p0.y, p1.z) * tt.z) * (1 - tt.y)
+          + (FC(p0.x, p1.y, p0.z) * (1 - tt.z) + FC(p0.x, p1.y, p1.z) * tt.z) * tt.y) * (1 - tt.x)
+         + ((FC(p1.x, p0.y, p0.z) * (1 - tt.z) + FC(p1.x, p0.y, p1.z) * tt.z) * (1 - tt.y)
+          + (FC(p1.x, p1.y, p0.z) * (1 - tt.z) + FC(p1.x, p1.y, p1.z) * tt.z) * tt.y) * tt.x;
+    #undef FC
+}
+
+kernel void prior_relax_tpl(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
+                            device const float* R [[buffer(2)]], device const float* tsdf [[buffer(3)]],
+                            device const float* wgt [[buffer(4)]], constant PriorP& pp [[buffer(5)]],
+                            uint3 g [[thread_position_in_grid]]) {
+    int nx = pp.dims_nh.x, ny = pp.dims_nh.y, nz = pp.dims_nh.z;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    if (observed(tsdf[i], wgt[i], pp.mw_fw_nt.x, pp.mw_fw_nt.y)) { dst[i] = src[i]; return; }
+    uint sx = uint(ny) * uint(nz), sy = uint(nz);
+    float s = 0.0f;
+    int n = 0;
+    if (x > 0) { s += src[i - sx]; n++; }
+    if (x < nx - 1) { s += src[i + sx]; n++; }
+    if (y > 0) { s += src[i - sy]; n++; }
+    if (y < ny - 1) { s += src[i + sy]; n++; }
+    if (z > 0) { s += src[i - 1]; n++; }
+    if (z < nz - 1) { s += src[i + 1]; n++; }
+    float a = pp.e3_alpha.w;
+    dst[i] = (1.0f - a) * s / float(n) + a * prior_template(pp, R, x, y, z);
 }
 
 kernel void prior_relax(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],

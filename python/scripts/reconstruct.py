@@ -92,7 +92,7 @@ def main():
         print(f"first pass: {len(ok) - sum(ok)} frames lost; refining")
         rv = a.refine_voxel_mm / 1000 if a.refine_voxel_mm else None
         res.volume, res.poses, res.info = refine(sess, res.frame_ids, res.poses, res.volume, res.up, p,
-                                                 passes=a.refine, voxel=rv)
+                                                 passes=a.refine, voxel=rv, ok=ok)
     v = res.volume
     np.savez_compressed(os.path.join(out, "volume.npz"), tsdf=v.tsdf.astype(np.float16), weight=v.weight.astype(np.float16),
                         origin=v.origin, voxel=v.voxel, trunc=v.trunc, up=res.up)

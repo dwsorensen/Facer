@@ -102,6 +102,12 @@ extension FusedVolume {
         let W = weight.contents().bindMemory(to: Float.self, capacity: nv)
         let vs = voxel
         let upN = simd_normalize(up)
+        var tLap = Date()
+        let timing = ProcessInfo.processInfo.environment["FACER_TIMING"] != nil
+        func lap(_ what: String) {
+            if timing { print(String(format: "  mesh: %@ %.2f s", what, Date().timeIntervalSince(tLap))) }
+            tLap = Date()
+        }
 
         // highest observed surface voxel along up -> cut height (99.9th percentile, as in Python)
         var heights: [Double] = []
@@ -121,13 +127,16 @@ extension FusedVolume {
         let cut = FusionMath.percentile(heights, 99.9) - settings.neckCutCM / 100   // (sorted twice; cheap next to meshing)
 
         let top = FusionMath.percentile(heights, 99.9)
+        lap("heights")
         let prior = ShapePrior.radialMap(T: T, W: W, dims: dims, origin: origin, voxel: vs, up: up, top: top, cutHeight: cut,
                                          minWeight: minWeight, freeWeight: Closing.freeWeight)
         guard let field = closedField(cut: cut, minWeight: minWeight, prior: prior, sigmaVox: settings.radiusMM / 1000 / vs,
                                       keep: Float(1 - min(max(settings.strength, 0), 1))) else { return nil }
+        lap("prior + closed field")
         let F = field.contents().bindMemory(to: Float.self, capacity: nv)
         var mesh = MarchingCubes.extract(F, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs)
         guard !mesh.faces.isEmpty else { return nil }
+        lap("marching cubes")
 
         let org = origin
         func conf(_ p: SIMD3<Float>) -> Float {
@@ -139,6 +148,7 @@ extension FusedVolume {
         }
         mesh = MeshOps.keepMostObserved(mesh, confidence: conf)
         if MeshOps.signedVolume(mesh) < 0 { mesh.faces = mesh.faces.map { SIMD3($0.x, $0.z, $0.y) } }
+        lap("components")
         let c = mesh.vertices.map(conf)
         let upF = SIMD3<Float>(upN)
         let pinned = mesh.vertices.map { abs(Double(simd_dot($0, upF)) - cut) < 1.5 * vs }
@@ -146,9 +156,11 @@ extension FusedVolume {
         let extracted = mesh.vertices
         if settings.fillSmooth > 0 { MeshOps.smoothUnconfident(&mesh, adj, confidence: c, pinned: pinned, iters: settings.fillSmooth) }
         if settings.polish > 0 { MeshOps.taubin(&mesh, adj, pinned: pinned, iters: settings.polish) }
+        lap("adjacency + smoothing")
         var out = FusedMesh(vertices: mesh.vertices, faces: mesh.faces, confidence: c, cutHeight: cut, up: upN)
         out.normals = MeshOps.fieldNormals(F, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs,
                                            vertices: mesh.vertices, extracted: extracted, faceNormals: out.vertexNormals())
+        lap("normals")
         return out
     }
 
@@ -178,30 +190,76 @@ extension FusedVolume {
             // person-shaped prior (ShapePrior / prior.py): F <- observed ? tsdf : P, then relax
             var rr = pr.r
             guard let R = device.makeBuffer(bytes: &rr, length: rr.count * 4, options: .storageModeShared) else { return nil }
-            let (alpha, iters) = ShapePrior.diffusionSteps(voxel: voxel)
             func f4(_ v: SIMD3<Double>, _ w: Double) -> SIMD4<Float> { SIMD4(Float(v.x), Float(v.y), Float(v.z), Float(w)) }
-            var pp = PriorGPU(c_h0: f4(pr.centre, pr.h0), e1_dh: f4(pr.e1, pr.dh), up_scale: f4(pr.up, trunc),
-                              e3_alpha: SIMD4(Float(pr.e3.x), Float(pr.e3.y), Float(pr.e3.z), alpha),
-                              dims_nh: SIMD4(dims.x, dims.y, dims.z, Int32(pr.nh)),
-                              mw_fw_nt: SIMD4(minWeight, Closing.freeWeight, Float(pr.nt), 0),
-                              origin_voxel: f4(origin, voxel))
-            let e = cb.makeComputeCommandEncoder()!
-            e.setComputePipelineState(pipe("prior_field"))
-            e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1); e.setBuffer(R, offset: 0, index: 2)
-            e.setBuffer(F, offset: 0, index: 3); e.setBuffer(B, offset: 0, index: 4)
-            e.setBytes(&pp, length: MemoryLayout<PriorGPU>.size, index: 5)
-            e.dispatchThreads(grid, threadsPerThreadgroup: tg)
-            e.endEncoding()
-            let relax = pipe("prior_relax")
-            for it in 0..<iters {
-                let (src, dst) = it % 2 == 0 ? (F, A) : (A, F)
-                let er = cb.makeComputeCommandEncoder()!
-                er.setComputePipelineState(relax)
-                er.setBuffer(src, offset: 0, index: 0); er.setBuffer(dst, offset: 0, index: 1); er.setBuffer(B, offset: 0, index: 2)
-                er.setBuffer(tsdf, offset: 0, index: 3); er.setBuffer(weight, offset: 0, index: 4)
-                er.setBytes(&pp, length: MemoryLayout<PriorGPU>.size, index: 5)
-                er.dispatchThreads(grid, threadsPerThreadgroup: tg)
-                er.endEncoding()
+            func params(_ d: SIMD3<Int32>, _ h: Double) -> PriorGPU {
+                PriorGPU(c_h0: f4(pr.centre, pr.h0), e1_dh: f4(pr.e1, pr.dh), up_scale: f4(pr.up, trunc),
+                         e3_alpha: SIMD4(Float(pr.e3.x), Float(pr.e3.y), Float(pr.e3.z), ShapePrior.diffusionSteps(voxel: h).0),
+                         dims_nh: SIMD4(d.x, d.y, d.z, Int32(pr.nh)),
+                         mw_fw_nt: SIMD4(minWeight, Closing.freeWeight, Float(pr.nt), 0),
+                         origin_voxel: f4(origin, h))
+            }
+            func relaxLoop(_ name: String, _ X: MTLBuffer, _ Y: MTLBuffer, _ n: Int, _ g: MTLSize, _ p: inout PriorGPU,
+                           _ b2: MTLBuffer, _ b3: MTLBuffer, _ b4: MTLBuffer?) {
+                let relax = pipe(name)
+                for it in 0..<n {
+                    let (src, dst) = it % 2 == 0 ? (X, Y) : (Y, X)
+                    let er = cb.makeComputeCommandEncoder()!
+                    er.setComputePipelineState(relax)
+                    er.setBuffer(src, offset: 0, index: 0); er.setBuffer(dst, offset: 0, index: 1)
+                    er.setBuffer(b2, offset: 0, index: 2); er.setBuffer(b3, offset: 0, index: 3)
+                    if let b4 { er.setBuffer(b4, offset: 0, index: 4) }
+                    er.setBytes(&p, length: MemoryLayout<PriorGPU>.size, index: 5)
+                    er.dispatchThreads(g, threadsPerThreadgroup: tg)
+                    er.endEncoding()
+                }
+            }
+            let f = ShapePrior.relaxFactor(voxel: voxel)
+            if f == 1 {
+                var pp = params(dims, voxel)
+                let e = cb.makeComputeCommandEncoder()!
+                e.setComputePipelineState(pipe("prior_field"))
+                e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1); e.setBuffer(R, offset: 0, index: 2)
+                e.setBuffer(F, offset: 0, index: 3); e.setBuffer(B, offset: 0, index: 4)
+                e.setBytes(&pp, length: MemoryLayout<PriorGPU>.size, index: 5)
+                e.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                e.endEncoding()
+                relaxLoop("prior_relax", F, A, ShapePrior.diffusionSteps(voxel: voxel).1, grid, &pp, B, tsdf, weight)
+            } else {
+                // cells of f^3 voxels (prior.fill_prior)
+                let cd = SIMD3<Int32>(Int32((nx + f - 1) / f), Int32((ny + f - 1) / f), Int32((nz + f - 1) / f))
+                let nc = Int(cd.x) * Int(cd.y) * Int(cd.z)
+                guard let Fc = device.makeBuffer(length: nc * 4, options: .storageModePrivate),
+                      let Ac = device.makeBuffer(length: nc * 4, options: .storageModePrivate),
+                      let Pc = device.makeBuffer(length: nc * 4, options: .storageModePrivate),
+                      let M = device.makeBuffer(length: nc, options: .storageModePrivate) else { return nil }
+                let cgrid = MTLSize(width: Int(cd.z), height: Int(cd.y), depth: Int(cd.x))
+                var pc = params(cd, voxel * Double(f))
+                var dimsF = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), Int32(f))
+                var cdims = SIMD4<Int32>(cd.x, cd.y, cd.z, 0)
+                // template on the cells -> Pc, and the starting Fc
+                let e = cb.makeComputeCommandEncoder()!
+                e.setComputePipelineState(pipe("prior_template_grid"))
+                e.setBuffer(R, offset: 0, index: 2); e.setBuffer(Fc, offset: 0, index: 3); e.setBuffer(Pc, offset: 0, index: 4)
+                e.setBytes(&pc, length: MemoryLayout<PriorGPU>.size, index: 5)
+                e.dispatchThreads(cgrid, threadsPerThreadgroup: tg)
+                e.endEncoding()
+                let ed = cb.makeComputeCommandEncoder()!
+                ed.setComputePipelineState(pipe("prior_down"))
+                ed.setBuffer(tsdf, offset: 0, index: 0); ed.setBuffer(weight, offset: 0, index: 1)
+                ed.setBuffer(Fc, offset: 0, index: 2); ed.setBuffer(M, offset: 0, index: 3)
+                ed.setBytes(&dimsF, length: 16, index: 4); ed.setBytes(&cdims, length: 16, index: 5); ed.setBytes(&mwfw, length: 8, index: 6)
+                ed.dispatchThreads(cgrid, threadsPerThreadgroup: tg)
+                ed.endEncoding()
+                relaxLoop("relax_masked", Fc, Ac, ShapePrior.diffusionSteps(voxel: voxel * Double(f)).1, cgrid, &pc, Pc, M, nil)
+                let eu = cb.makeComputeCommandEncoder()!
+                eu.setComputePipelineState(pipe("prior_up"))
+                eu.setBuffer(tsdf, offset: 0, index: 0); eu.setBuffer(weight, offset: 0, index: 1)
+                eu.setBuffer(Fc, offset: 0, index: 2); eu.setBuffer(F, offset: 0, index: 3)
+                eu.setBytes(&dimsF, length: 16, index: 4); eu.setBytes(&cdims, length: 16, index: 5); eu.setBytes(&mwfw, length: 8, index: 6)
+                eu.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                eu.endEncoding()
+                var pf = params(dims, voxel)
+                relaxLoop("prior_relax_tpl", F, A, ShapePrior.fineSteps, grid, &pf, R, tsdf, weight)
             }
         } else {
             // which unobserved space is enclosed (closing.py): cells of ~4.5 mm, rays out to 25 cm

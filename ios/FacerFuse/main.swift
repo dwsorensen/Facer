@@ -1,6 +1,7 @@
 // facerfuse: run the app's Metal fusion on the Mac, for checking it against python/scripts/reconstruct.py.
 //
 //   facerfuse SESSION_DIR OUT_DIR [--max-frames N] [--python] [--cut CM] [--preset NAME] [--preview] [--views]
+//             [--detail VOXEL_MM [--detail-passes N]]
 //
 // --python uses reconstruct.py's volume and mesh settings (for comparing numbers with Python);
 // without it, the app's (taller volume, 28 cm neck cut). --preview also writes the live-view
@@ -13,6 +14,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Metal
 import simd
 import UniformTypeIdentifiers
 
@@ -39,6 +41,10 @@ func option(_ f: String) -> String? {
 let python = flag("--python")
 let wantPreview = flag("--preview")
 let wantViews = flag("--views")
+let remeshPath = option("--remesh")
+let viewAzimuth = Float(option("--az").flatMap(Double.init) ?? 0)
+let detailMM = option("--detail").flatMap(Double.init)       // second pass at this voxel size (DetailPass)
+let detailPasses = option("--detail-passes").flatMap(Int.init) ?? 2
 var settings = python ? MeshSettings.python : MeshSettings()
 if let c = option("--cut").flatMap(Double.init) { settings.neckCutCM = c }
 if let v = option("--radius").flatMap(Double.init) { settings.radiusMM = v }
@@ -49,10 +55,55 @@ if let p = option("--preset") {
     guard let pr = MeshSettings.Preset(rawValue: p) else { fail("presets: " + MeshSettings.Preset.allCases.map(\.rawValue).joined(separator: ", ")) }
     settings = settings.with(pr)
 }
-guard args.count == 2 else { fail("usage: facerfuse SESSION_DIR OUT_DIR [--max-frames N] [--python] [--cut CM] [--preset NAME] [--preview] [--views]") }
+guard args.count == 2 || (remeshPath != nil && args.count == 1) else { fail("usage: facerfuse SESSION_DIR OUT_DIR [--max-frames N] [--python] [--cut CM] [--preset NAME] [--preview] [--views] [--az DEG]\n       facerfuse OUT_DIR --remesh VOLUME.bin [mesh options] [--views]") }
 let root = URL(fileURLWithPath: (args[0] as NSString).expandingTildeInPath)
-let out = URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath)
+let out = URL(fileURLWithPath: (args[remeshPath != nil ? 0 : 1] as NSString).expandingTildeInPath)
 try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+
+/// views.png (6 sides), front.png (large), front_face_normals.png, coverage.png; --az turns them.
+func writeViews(_ mesh: FusedMesh, device: MTLDevice) {
+    let az0 = viewAzimuth
+    // front, three-quarter, profile, back, other profile, top: one strip
+    let ms = ModelScene(mesh: mesh)
+    let views: [(Float, Float)] = [(0, 5), (45, 10), (90, 5), (180, 5), (-90, 5), (20, 70)]
+    let tw = 360, th = 440
+    let strip = CGContext(data: nil, width: tw * views.count, height: th, bitsPerComponent: 8, bytesPerRow: 0,
+                          space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    for (i, v) in views.enumerated() {
+        ms.setView(azimuth: v.0 + az0, elevation: v.1)
+        if let im = ms.snapshot(width: tw, height: th, device: device) {
+            strip.draw(im, in: CGRect(x: i * tw, y: 0, width: tw, height: th))
+        }
+    }
+    writePNG(strip.makeImage()!, "views.png")
+    // a large front view, and the same with face-averaged normals, to compare shading
+    ms.setView(azimuth: az0, elevation: 5)
+    if let im = ms.snapshot(width: 900, height: 1100, device: device) { writePNG(im, "front.png") }
+    var plain = mesh
+    plain.normals = nil
+    let ps = ModelScene(mesh: plain)
+    ps.setView(azimuth: az0, elevation: 5)
+    if let im = ps.snapshot(width: 900, height: 1100, device: device) { writePNG(im, "front_face_normals.png") }
+    ms.coverage = true
+    ms.setView(azimuth: az0, elevation: 5)
+    if let im = ms.snapshot(width: tw, height: th, device: device) { writePNG(im, "coverage.png") }
+}
+
+if let vpath = remeshPath {
+    // mesh a stored volume (the app's volume.bin, or python volume_file.write_volume) into OUT_DIR
+    do {
+        let t0 = Date()
+        let v = try StoredVolume(data: Data(contentsOf: URL(fileURLWithPath: vpath)))
+        print("volume \(v.dims.x) x \(v.dims.y) x \(v.dims.z) at \(v.voxel * 1000) mm, read \(String(format: "%.1f", Date().timeIntervalSince(t0))) s")
+        let t1 = Date()
+        guard let mesh = v.extractMesh(settings) else { fail("no surface") }
+        print(String(format: "mesh %.1f s, %d triangles", Date().timeIntervalSince(t1), mesh.faces.count))
+        try mesh.plyData().write(to: out.appendingPathComponent("head.ply"))
+        try mesh.stlData().write(to: out.appendingPathComponent("head.stl"))
+        if wantViews { writeViews(mesh, device: v.device) }
+    } catch { fail("\(error)") }
+    exit(0)
+}
 
 do {
     let t0 = Date()
@@ -79,8 +130,17 @@ do {
         }
         tFuse += Date().timeIntervalSince(b)
     }
+    var model = eng
+    if let mm = detailMM {
+        let a = Date()
+        let (fine, st) = try DetailPass.run(session: s, coarse: eng, frames: Array(0..<n), poses: eng.poses, ok: eng.infos.map(\.ok),
+                                             voxel: mm / 1000, passes: detailPasses, maxDepth: params.zMax)
+        print(String(format: "detail pass: %d x %d x %d at %.2f mm, head-only fit median %.2f mm, fused %d/%d frames, %.1f s",
+                     st.dims.x, st.dims.y, st.dims.z, mm, st.medianFitMM, st.used, st.frames, Date().timeIntervalSince(a)))
+        model = fine
+    }
     let c = Date()
-    guard let mesh = eng.extractMesh(settings) else { fail("no surface") }
+    guard let mesh = model.extractMesh(settings) else { fail("no surface") }
     let tMesh = Date().timeIntervalSince(c)
     let lost = eng.infos.filter { !$0.ok }.count
     let pv = mesh.printFrameVertices()
@@ -103,9 +163,9 @@ do {
 
     // stored volume: size, and how far its mesh is from the live one
     let d0 = Date()
-    let vol = try StoredVolume.encode(eng)
+    let vol = try StoredVolume.encode(model)
     try vol.write(to: out.appendingPathComponent("volume.bin"))
-    let back = try StoredVolume(data: vol, device: eng.device)
+    let back = try StoredVolume(data: vol, device: model.device)
     let tVol = Date().timeIntervalSince(d0)
     let e0 = Date()
     if let m2 = back.extractMesh(settings) {
@@ -122,32 +182,7 @@ do {
         }
         writePNG(img, "preview.png")
     }
-    if wantViews {
-        // front, three-quarter, profile, back, other profile, top: one strip
-        let ms = ModelScene(mesh: mesh)
-        let views: [(Float, Float)] = [(0, 5), (45, 10), (90, 5), (180, 5), (-90, 5), (20, 70)]
-        let tw = 360, th = 440
-        let strip = CGContext(data: nil, width: tw * views.count, height: th, bitsPerComponent: 8, bytesPerRow: 0,
-                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        for (i, v) in views.enumerated() {
-            ms.setView(azimuth: v.0, elevation: v.1)
-            if let im = ms.snapshot(width: tw, height: th, device: eng.device) {
-                strip.draw(im, in: CGRect(x: i * tw, y: 0, width: tw, height: th))
-            }
-        }
-        writePNG(strip.makeImage()!, "views.png")
-        // a large front view, and the same with face-averaged normals, to compare shading
-        ms.setView(azimuth: 0, elevation: 5)
-        if let im = ms.snapshot(width: 900, height: 1100, device: eng.device) { writePNG(im, "front.png") }
-        var plain = mesh
-        plain.normals = nil
-        let ps = ModelScene(mesh: plain)
-        ps.setView(azimuth: 0, elevation: 5)
-        if let im = ps.snapshot(width: 900, height: 1100, device: eng.device) { writePNG(im, "front_face_normals.png") }
-        ms.coverage = true
-        ms.setView(azimuth: 0, elevation: 5)
-        if let im = ms.snapshot(width: tw, height: th, device: eng.device) { writePNG(im, "coverage.png") }
-    }
+    if wantViews { writeViews(mesh, device: eng.device) }
     print("wrote \(out.path)/head.stl, head.ply, poses.json, volume.bin")
 } catch {
     fail("error: \(error)")
