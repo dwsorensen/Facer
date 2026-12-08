@@ -92,7 +92,7 @@ enum DetailPass {
     /// pass throws if that would be no finer than the coarse volume.
     static func run(session s: FusionSession, coarse: FusionEngine, frames: [Int], poses: [simd_double4x4], ok: [Bool],
                     voxel requested: Double, depthBelowCrown: Double = 0.46, memoryBudget: Int? = nil,
-                    passes: Int = 2, maxDepth: Double? = nil, roiRadius: Double = 0.15,
+                    passes: Int = 2, maxDepth: Double? = nil, roiRadius: Double = 0.15, trunc: Double? = nil,
                     cancelled: () -> Bool = { false },
                     progress: (Int, Int) -> Void = { _, _ in }) throws -> (FusionEngine, Stats) {
         let t0 = Date()
@@ -105,6 +105,7 @@ enum DetailPass {
         p.voxel = voxel
         p.volumeSize = (box.size / voxel).rounded(.up) * voxel   // refine.py: ceil(size / voxel)
         if let z = maxDepth { p.zMax = z }
+        if let t = trunc { p.trunc = t }
         let fine = try FusionEngine(intrinsics: s.intrinsics, remap: s.remap, params: p, device: coarse.device)
         var model: FusionEngine = coarse
         var centre = box.centre

@@ -1,7 +1,7 @@
 // facerfuse: run the app's Metal fusion on the Mac, for checking it against python/scripts/reconstruct.py.
 //
 //   facerfuse SESSION_DIR OUT_DIR [--max-frames N] [--python] [--cut CM] [--preset NAME] [--preview] [--views]
-//             [--detail VOXEL_MM [--detail-passes N]]
+//             [--detail VOXEL_MM [--detail-passes N] [--detail-trunc MM]]
 //
 // --python uses reconstruct.py's volume and mesh settings (for comparing numbers with Python);
 // without it, the app's (taller volume, 28 cm neck cut). --preview also writes the live-view
@@ -45,6 +45,7 @@ let remeshPath = option("--remesh")
 let viewAzimuth = Float(option("--az").flatMap(Double.init) ?? 0)
 let detailMM = option("--detail").flatMap(Double.init)       // second pass at this voxel size (DetailPass)
 let detailPasses = option("--detail-passes").flatMap(Int.init) ?? 2
+let detailTrunc = option("--detail-trunc").flatMap(Double.init).map { $0 / 1000 }
 let liveSkip = option("--live-skip").flatMap(Int.init) ?? 1     // first pass sees every n-th frame (phone GPU behind)
 let budgetMB = option("--budget-mb").flatMap(Int.init)             // detail pass memory budget
 let noGate = flag("--no-gate")
@@ -146,7 +147,8 @@ do {
         else { fail("nothing tracked") }
         let (fine, st) = try DetailPass.run(session: s, coarse: eng, frames: Array(0..<n), poses: P, ok: ok,
                                              voxel: mm / 1000, depthBelowCrown: max(settings.neckCutCM / 100 + 0.04, 0.30),
-                                             memoryBudget: budgetMB.map { $0 << 20 }, passes: detailPasses, maxDepth: params.zMax)
+                                             memoryBudget: budgetMB.map { $0 << 20 }, passes: detailPasses, maxDepth: params.zMax,
+                                             trunc: detailTrunc)
         print(String(format: "detail pass: %d x %d x %d at %.2f mm (asked %.2f), head-only fit median %.2f mm, fused %d/%d frames, %.1f s, peak est. %.0f MB",
                      st.dims.x, st.dims.y, st.dims.z, st.voxel * 1000, mm, st.medianFitMM, st.used, st.frames, Date().timeIntervalSince(a),
                      Double(DetailPass.peakBytes(size: SIMD3(Double(st.dims.x), Double(st.dims.y), Double(st.dims.z)) * st.voxel, voxel: st.voxel)) / 1e6))

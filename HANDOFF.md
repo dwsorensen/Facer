@@ -50,9 +50,11 @@ Overnight goal: a clean, natural, printable "statue" from Daniel's two real scan
    truncation distance deep behind it (the fine volume keeps the coarse truncation, ~6 mm),
    thicker than what *Thin bits* removes, and the unseen space behind is only partly filled.
    Closing at 4 mm does not fill it (holes > 8 mm); the region is above the chin, so *Clothing*
-   doesn't reach it; deleting sheets outside the prior's envelope would also delete ears. Options:
-   a smaller truncation in the fine volume (needs the full benchmark), or a confidence test on
-   one-sided sheets. Scanning with the hood down avoids it.
+   doesn't reach it; deleting sheets outside the prior's envelope would also delete ears.
+   Tried a smaller truncation in the fine volume (`facerfuse --detail-trunc 4` / `3`): the face
+   breaks up first (at 3 mm the nose is gone, at 4 mm boxy debris and a hole by the eye) while
+   the sponge stays, so 6 mm stays. Left: a test for one-sided sheets (observed free space on one
+   side, never-seen space on the other). Scanning with the hood down avoids it.
 2. Lumpy crown on 220024 (hood fabric); 212542's hair has small boxy notches along strand edges.
 3. Phone: detail-pass time and memory, half-precision volume storage if memory is tight.
 
