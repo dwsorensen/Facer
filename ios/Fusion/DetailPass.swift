@@ -20,10 +20,11 @@ enum DetailPass {
     }
 
     /// Bytes at peak for a fine volume of this size: tsdf + weight (8 per voxel) while fusing,
-    /// plus three float fields while meshing (12 per voxel), plus ~64 MB of frame buffers.
+    /// plus three float fields and a byte mask while meshing (13 per voxel), plus ~64 MB of
+    /// frame buffers.
     static func peakBytes(size: SIMD3<Double>, voxel: Double) -> Int {
         let n = (size / voxel).rounded(.up)
-        return Int(n.x * n.y * n.z) * 20 + 64 << 20
+        return Int(n.x * n.y * n.z) * 21 + 64 << 20
     }
 
     /// The finest voxel >= `requested` whose peak fits in `budget` bytes (steps of 5%).

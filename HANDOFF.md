@@ -28,9 +28,15 @@ Overnight goal: a clean, natural, printable "statue" from Daniel's two real scan
 * **Statue finish** (MeshSettings; mesh.extract has the same options):
   - *Sculpt* (default 20): bilateral normal filtering (Zheng et al. 2011) + vertex fit, then 5
     Taubin passes (without them, smooth skin showed terraces). Removes speckle, keeps creases.
-  - *Thin bits* (2.25 mm): flat-ball opening of the field, kept only near voxels that changed
-    side, so smooth surfaces don't move. A closing (fills cracks) is off: on the synthetic head
-    it filled the brow/nose notch (face RMS 0.25 → 0.57 mm).
+  - *Thin bits* (2.25 mm): flat-ball opening of the field, used only within 2 voxels of voxels
+    where it moved the field across the surface by more than half a voxel, so smooth surfaces
+    don't move. Flat morphology on a grid leaves a remnant of a strand just thicker than the
+    ball as a plateau over a voxelised ball: faceted 3–4 mm "tablets" on 212542's hair that
+    sculpt sharpened. The opened field is now blurred (σ = 0.33 × radius) before it is used:
+    tablets become soft lozenges. Synthetic face RMS (thin / thin + sculpt) 0.100 / 0.104 →
+    0.102 / 0.108 mm (threshold alone: 0.096 / 0.101; σ = 0.5 removes the tablets fully but
+    narrows the lip line: 0.119 / 0.116). A closing (fills cracks) is off: on the synthetic
+    head it filled the brow/nose notch (face RMS 0.25 → 0.57 mm).
   - *Clothing* (new, default 4 mm; mesh.drape): below the chin only (smoothstep from 22 to 26 cm
     below the crown) an opening at 4 mm (two 2 mm balls each way) and a 3 mm Gaussian blur of the
     field, then the cut again so the base stays flat. On 212542 it turns the ragged t-shirt edge
@@ -55,7 +61,8 @@ Overnight goal: a clean, natural, printable "statue" from Daniel's two real scan
    breaks up first (at 3 mm the nose is gone, at 4 mm boxy debris and a hole by the eye) while
    the sponge stays, so 6 mm stays. Left: a test for one-sided sheets (observed free space on one
    side, never-seen space on the other). Scanning with the hood down avoids it.
-2. Lumpy crown on 220024 (hood fabric); 212542's hair has small boxy notches along strand edges.
+2. Lumpy crown on 220024 (hood fabric). A proper fix for the tablets would re-distance the field
+   before the opening (then erosion is an exact offset), instead of blurring.
 3. Phone: detail-pass time and memory, half-precision volume storage if memory is tight.
 
 ## Update, Dec 7 2026 night: live fusion, model editor, display themes

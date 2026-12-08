@@ -382,19 +382,51 @@ extension FusedVolume {
             }
             morphed = true
         }
+        // mesh.clean_thin: mark where the opening changed side (M), blur the opened field
+        // (rounds the plateau "tablets" flat morphology leaves), use it only near M
+        var R = morphed ? A : B
         if morphed {
+            guard let M = device.makeBuffer(length: nv, options: .storageModePrivate) else { return nil }
+            var d4 = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), 0)
+            let em = cb.makeComputeCommandEncoder()!
+            em.setComputePipelineState(pipe("sign_changed"))
+            em.setBuffer(B, offset: 0, index: 0); em.setBuffer(F, offset: 0, index: 1); em.setBuffer(M, offset: 0, index: 2)
+            em.setBytes(&d4, length: 16, index: 3)
+            var tau = Float(0.5 * voxel / trunc)
+            em.setBytes(&tau, length: 4, index: 4)
+            em.dispatchThreads(grid, threadsPerThreadgroup: tg)
+            em.endEncoding()
+            var fm = F, out = A
+            let tb = MeshOps.thinBlur * openVox
+            if tb > 0 {
+                let rd = min(Int(4 * tb + 0.5), 30)
+                var bt = (-rd...rd).map { Float(exp(-0.5 * Double($0 * $0) / (tb * tb))) }
+                let bs = bt.reduce(0, +)
+                bt = bt.map { $0 / bs }
+                var r32 = Int32(rd)
+                for (axis, (src, dst)) in [(F, A), (A, F), (F, A)].enumerated() {
+                    var da = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), Int32(axis))
+                    let e = cb.makeComputeCommandEncoder()!
+                    e.setComputePipelineState(blur)
+                    e.setBuffer(src, offset: 0, index: 0); e.setBuffer(dst, offset: 0, index: 1)
+                    e.setBytes(&da, length: 16, index: 2); e.setBytes(&bt, length: bt.count * 4, index: 3)
+                    e.setBytes(&r32, length: 4, index: 4)
+                    e.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                    e.endEncoding()
+                }
+                (fm, out, R) = (A, F, F)
+            }
             var dr = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), 2)
             let e = cb.makeComputeCommandEncoder()!
             e.setComputePipelineState(pipe("morph_select"))
-            e.setBuffer(B, offset: 0, index: 0); e.setBuffer(F, offset: 0, index: 1); e.setBuffer(A, offset: 0, index: 2)
-            e.setBytes(&dr, length: 16, index: 3)
+            e.setBuffer(B, offset: 0, index: 0); e.setBuffer(fm, offset: 0, index: 1); e.setBuffer(out, offset: 0, index: 2)
+            e.setBytes(&dr, length: 16, index: 3); e.setBuffer(M, offset: 0, index: 4)
             e.dispatchThreads(grid, threadsPerThreadgroup: tg)
             e.endEncoding()
         }
-        let R = morphed ? A : B
         if drapeVox >= 0.5 {
             // mesh.drape: opening by n small balls each way, blur, blend in below the chin
-            let (X, Y) = morphed ? (B, F) : (A, F)
+            let (X, Y) = !morphed ? (A, F) : (R === A ? (B, F) : (A, B))
             let n = max(1, Int((drapeVox / 3).rounded()))
             var ball = MeshOps.ball(radius: drapeVox / Double(n))
             var nb = Int32(ball.count)
@@ -885,6 +917,7 @@ enum MeshOps {
 
     static let sculptPolish = 5
     static let closeFraction = 0.0      // mesh.CLOSE_FRACTION
+    static let thinBlur = 0.33          // mesh.THIN_BLUR (fraction of the opening radius)
     // mesh.DRAPE_FROM, DRAPE_FULL (metres below the crown), DRAPE_BLUR
     static let drapeFrom = 0.22, drapeFull = 0.26, drapeBlur = 0.75
 

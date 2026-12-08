@@ -50,7 +50,7 @@ def closed_field(vol: TSDFVolume, up, cut_height, min_weight=0.5, fill_blur_vox=
     h = ax[0][:, None, None] + ax[1][None, :, None] + ax[2][None, None, :]
     F = np.maximum(F, (cut_height - h) / vol.trunc)
     if thin_mm > 0:
-        F = clean_thin(F, thin_mm / 1000 / vol.voxel)
+        F = clean_thin(F, thin_mm / 1000 / vol.voxel, 0.5 * vol.voxel / vol.trunc)
     if drape_mm > 0 and top is not None:
         F = drape(F, h, top, cut_height, drape_mm / 1000 / vol.voxel, vol.trunc)
     return np.pad(F, 1, constant_values=1.0), seen
@@ -119,7 +119,7 @@ def morph(F, offs, take_max, out):
 CLOSE_FRACTION = 0.0
 
 
-def clean_thin(F, r_vox):
+def clean_thin(F, r_vox, tau=0.0625):
     """Opening at r: removes solid thinner than 2r (hood flaps, fins at depth edges, stray
     strands). Synthetic head, 0.75 mm, true poses: face RMS 0.084 -> 0.104 mm at r = 2.25 mm.
     (Optionally first a closing at CLOSE_FRACTION * r, which fills cracks.)"""
@@ -134,14 +134,35 @@ def clean_thin(F, r_vox):
         morph(A, o, modes[1], B)
     # min/max pick values from discrete offsets, which ripples the field by a fraction of a voxel
     # everywhere (terraces once sculpted): keep the morphed field only near voxels that changed side
+    # (the ripple also flips voxels hugging the surface everywhere; a removed flap moves the field
+    # by more than half a voxel (tau, field units): only that counts, else the blur below would
+    # soften the whole face)
+    changed = ((F < 0) != (B < 0)) & (np.abs(B - F) > tau)
+    # a remnant the erosion left of a strand just thicker than 2r comes back as a flat plateau over
+    # a voxelised ball: faceted 3-4 mm "tablets" that sculpt sharpens. A blur of the opened field
+    # rounds them; where it is used is still decided by the unblurred field (the blur alone shifts
+    # the surface slightly everywhere and would blur the whole face)
+    if THIN_BLUR > 0:
+        B = gaussian_filter(B, THIN_BLUR * r_vox).astype(np.float32)
     out = np.empty_like(F)
-    morph_select(F, B, 2, out)
+    morph_select(F, B, changed, 2, out)
     return out
 
 
+# blur of the opened field in clean_thin, as a fraction of the opening radius (MeshOps.thinBlur).
+# Synthetic head, 0.75 mm, true poses, thin / thin + sculpt (fusion_bench.py): face RMS
+#   old select (any sign change, no blur)  0.100 / 0.104 mm; truth->mesh face RMS 0.255 / 0.258
+#   changes > tau only, no blur            0.096 / 0.101;    0.255 / 0.258
+#   ... + blur 0.33                         0.102 / 0.108;    0.301 / 0.307
+#   ... + blur 0.5                          0.119 / 0.116;    0.339 / 0.345 (narrows the lip line)
+# On 212542's hair 0.33 turns the faceted tablets into soft lozenges; 0.5 removes them.
+THIN_BLUR = 0.33
+
+
 @njit(parallel=True, cache=True)
-def morph_select(F, Fm, r, out):
-    """Fm within r voxels of a voxel whose sign differs between F and Fm, else F."""
+def morph_select(F, Fm, changed, r, out):
+    """Fm within r voxels of a voxel marked in `changed` (its side differs between F and the
+    opened field), else F."""
     nx, ny, nz = F.shape
     for i in prange(nx):
         for j in range(ny):
@@ -150,7 +171,7 @@ def morph_select(F, Fm, r, out):
                 for a in range(max(i - r, 0), min(i + r, nx - 1) + 1):
                     for b in range(max(j - r, 0), min(j + r, ny - 1) + 1):
                         for c in range(max(k - r, 0), min(k + r, nz - 1) + 1):
-                            if (F[a, b, c] < 0) != (Fm[a, b, c] < 0):
+                            if changed[a, b, c]:
                                 near = True
                                 break
                         if near:

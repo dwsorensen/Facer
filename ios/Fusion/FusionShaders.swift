@@ -675,11 +675,24 @@ kernel void drape_blend(device float* F [[buffer(0)]], device const float* Fd [[
     F[i] = max((1.0f - b) * F[i] + b * Fd[i], (up_cut.w - h) / vp.trunc_maxw_wobs_wfree.x);
 }
 
-// mesh.clean_thin's last step: the morphed field only within `r` voxels of a voxel whose side of
-// the surface changed (a flap removed, a crack filled); elsewhere the original, untouched.
+// mesh.clean_thin: where the opening moved a voxel to the other side of the surface.
+// Only changes of more than `tau` (half a voxel, in field units) count: the flat morphology's ripple
+// flips voxels hugging the surface everywhere.
+kernel void sign_changed(device const float* F [[buffer(0)]], device const float* Fm [[buffer(1)]],
+                         device uchar* M [[buffer(2)]], constant int4& dims [[buffer(3)]],
+                         constant float& tau [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
+    int nx = dims.x, ny = dims.y, nz = dims.z;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    M[i] = ((F[i] < 0.0f) != (Fm[i] < 0.0f)) && fabs(Fm[i] - F[i]) > tau ? 1 : 0;
+}
+
+// mesh.clean_thin's last step: the morphed field (blurred, mesh.THIN_BLUR) only within `r`
+// voxels of a voxel whose side changed (a flap removed); elsewhere the original, untouched.
 kernel void morph_select(device const float* F [[buffer(0)]], device const float* Fm [[buffer(1)]],
                          device float* out [[buffer(2)]], constant int4& dims_r [[buffer(3)]],
-                         uint3 g [[thread_position_in_grid]]) {
+                         device const uchar* M [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
     int nx = dims_r.x, ny = dims_r.y, nz = dims_r.z, r = dims_r.w;
     int z = g.x, y = g.y, x = g.z;
     if (x >= nx || y >= ny || z >= nz) return;
@@ -688,8 +701,7 @@ kernel void morph_select(device const float* F [[buffer(0)]], device const float
     for (int a = max(x - r, 0); a <= min(x + r, nx - 1) && !near; a++)
         for (int b = max(y - r, 0); b <= min(y + r, ny - 1) && !near; b++)
             for (int c = max(z - r, 0); c <= min(z + r, nz - 1); c++) {
-                uint j = (uint(a) * uint(ny) + uint(b)) * uint(nz) + uint(c);
-                if ((F[j] < 0.0f) != (Fm[j] < 0.0f)) { near = true; break; }
+                if (M[(uint(a) * uint(ny) + uint(b)) * uint(nz) + uint(c)]) { near = true; break; }
             }
     out[i] = near ? Fm[i] : F[i];
 }
