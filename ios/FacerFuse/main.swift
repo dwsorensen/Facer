@@ -56,6 +56,7 @@ if let v = option("--polish").flatMap(Int.init) { settings.polish = v }
 if let v = option("--fill").flatMap(Int.init) { settings.fillSmooth = v }
 if let v = option("--sculpt").flatMap(Int.init) { settings.sculpt = v }
 if let v = option("--thin").flatMap(Double.init) { settings.thinMM = v }
+if let v = option("--drape").flatMap(Double.init) { settings.drapeMM = v }
 if let p = option("--preset") {
     guard let pr = MeshSettings.Preset(rawValue: p) else { fail("presets: " + MeshSettings.Preset.allCases.map(\.rawValue).joined(separator: ", ")) }
     settings = settings.with(pr)

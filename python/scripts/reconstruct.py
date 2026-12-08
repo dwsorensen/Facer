@@ -74,6 +74,7 @@ def main():
     ap.add_argument("--refine-voxel-mm", type=float, default=None, help="voxel size for the refined fusion")
     ap.add_argument("--thin-mm", type=float, default=2.25, help="remove flaps thinner than 2x this (mesh.clean_thin); 0 = off")
     ap.add_argument("--sculpt", type=int, default=20, help="feature-preserving denoising iterations (mesh.sculpt); 0 = off")
+    ap.add_argument("--drape-mm", type=float, default=4.0, help="body finish below the chin (mesh.drape): opening radius, mm; 0 = off")
     ap.add_argument("--volume-cm", type=float, default=38.4, help="side of the (cubic) volume")
     a = ap.parse_args()
     a.session = resolve_session_path(os.path.expanduser(a.session))
@@ -99,7 +100,8 @@ def main():
     v = res.volume
     np.savez_compressed(os.path.join(out, "volume.npz"), tsdf=v.tsdf.astype(np.float16), weight=v.weight.astype(np.float16),
                         origin=v.origin, voxel=v.voxel, trunc=v.trunc, up=res.up)
-    mesh = extract(res.volume, res.up, neck_cut_below_top=a.neck_cut_cm / 100, thin_mm=a.thin_mm, sculpt_iters=a.sculpt)
+    mesh = extract(res.volume, res.up, neck_cut_below_top=a.neck_cut_cm / 100, thin_mm=a.thin_mm, sculpt_iters=a.sculpt,
+                   drape_mm=a.drape_mm)
     mesh.export(os.path.join(out, "head.ply"))
     pm = to_print_frame(mesh, res.up)
     pm.export(os.path.join(out, "head.stl"))

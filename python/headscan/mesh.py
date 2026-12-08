@@ -22,10 +22,12 @@ from .tsdf import TSDFVolume
 CLOSING = {"mode": "prior", "reach": 0.006, "scale_trunc": 1.0}
 
 
-def closed_field(vol: TSDFVolume, up, cut_height, min_weight=0.5, fill_blur_vox=1.5, thin_mm=0.0):
+def closed_field(vol: TSDFVolume, up, cut_height, min_weight=0.5, fill_blur_vox=1.5, thin_mm=0.0, drape_mm=0.0,
+                 top=None):
     """Signed field (negative inside). Unobserved space: the person-shaped prior relaxed from
     the observed data (prior.py), or if no template fits, solid only where the observed
-    surface encloses it (closing.py). Everything below the cut is empty."""
+    surface encloses it (closing.py). Everything below the cut is empty. thin_mm: clean_thin;
+    drape_mm, top (crown height along up): drape() below the chin."""
     from .closing import observed, unseen_field
 
     F = vol.tsdf.copy()
@@ -49,7 +51,36 @@ def closed_field(vol: TSDFVolume, up, cut_height, min_weight=0.5, fill_blur_vox=
     F = np.maximum(F, (cut_height - h) / vol.trunc)
     if thin_mm > 0:
         F = clean_thin(F, thin_mm / 1000 / vol.voxel)
+    if drape_mm > 0 and top is not None:
+        F = drape(F, h, top, cut_height, drape_mm / 1000 / vol.voxel, vol.trunc)
     return np.pad(F, 1, constant_values=1.0), seen
+
+
+# drape(): where the body finish starts and where it is complete, metres below the crown (the
+# chin is ~21-23 cm below the crown, hair or hood included), and its blur relative to the opening
+DRAPE_FROM, DRAPE_FULL, DRAPE_BLUR = 0.22, 0.26, 0.75
+
+
+def drape(F, h, top, cut_height, r_vox, trunc):
+    """Body finish, like the simplified drapery of a sculpted bust: below the chin, an opening at
+    r (repeated small balls, ~ one ball of r) removes collar flaps, strings and fabric clutter
+    thinner than 2r, then a Gaussian blur (sigma DRAPE_BLUR * r) smooths what is left. Clothing
+    is fused with head-aligned poses (refine.py), so it is both rough and slightly doubled; the
+    head is untouched. Blended in by height over DRAPE_FROM..DRAPE_FULL (smoothstep); the cut
+    is applied again so the base stays flat.
+    On the real scans (0.75 mm, 4 mm): HANDOFF.md, Dec 8. MeshExtractor (drape_blend) mirrors it."""
+    F = F.astype(np.float32)
+    n = max(1, int(round(r_vox / 3)))
+    o = ball(r_vox / n)
+    X, Y = F.copy(), np.empty_like(F)
+    for take_max in (True, False):
+        for _ in range(n):
+            morph(X, o, take_max, Y)
+            X, Y = Y, X
+    X = gaussian_filter(X, DRAPE_BLUR * r_vox)
+    b = np.clip(((top - DRAPE_FROM) - h) / (DRAPE_FULL - DRAPE_FROM), 0, 1).astype(np.float32)
+    b = b * b * (3 - 2 * b)
+    return np.maximum((1 - b) * F + b * X, (cut_height - h) / trunc).astype(np.float32)
 
 
 def ball(r):
@@ -130,9 +161,10 @@ def morph_select(F, Fm, r, out):
 
 
 def extract(vol: TSDFVolume, up, neck_cut_below_top=0.25, min_weight=0.5, smooth_iters=10, keep_largest=True,
-            thin_mm=0.0, sculpt_iters=0):
+            thin_mm=0.0, sculpt_iters=0, drape_mm=0.0):
     """Returns a trimesh.Trimesh in world metres with a per-vertex 'confidence' attribute (0..1).
-    thin_mm: clean_thin radius; sculpt_iters: sculpt() iterations (the app's defaults: 2.25, 20)."""
+    thin_mm: clean_thin radius; sculpt_iters: sculpt() iterations; drape_mm: drape() opening
+    (the app's defaults: 2.25, 20, 4)."""
     import trimesh
     from skimage.measure import marching_cubes
 
@@ -142,7 +174,7 @@ def extract(vol: TSDFVolume, up, neck_cut_below_top=0.25, min_weight=0.5, smooth
     pts = vol.world_points(np.nonzero(surf))
     top = np.percentile(pts @ up, 99.9)
     cut = top - neck_cut_below_top
-    F, seen = closed_field(vol, up, cut, min_weight, thin_mm=thin_mm)
+    F, seen = closed_field(vol, up, cut, min_weight, thin_mm=thin_mm, drape_mm=drape_mm, top=top)
     v, f, _, _ = marching_cubes(F, 0.0, spacing=(vol.voxel,) * 3, gradient_direction="ascent")
     v = v - vol.voxel + vol.origin + 0.5 * vol.voxel
     m = trimesh.Trimesh(v, f, process=True)

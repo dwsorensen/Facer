@@ -99,6 +99,7 @@ final class VolumeTests: XCTestCase {
         let base = MeshSettings()
         XCTAssertEqual(base.preset, .smooth)     // new scans: sculpted
         XCTAssertEqual(base.thinMM, 2.25)
+        XCTAssertEqual(base.drapeMM, 4)
         let all = MeshSettings.Preset.allCases.map { base.with($0) }
         for i in 0..<all.count { for j in (i + 1)..<all.count { XCTAssertNotEqual(all[i], all[j]) } }
         // each step smooths at least as much as the one before
@@ -107,16 +108,18 @@ final class VolumeTests: XCTestCase {
             XCTAssertLessThanOrEqual(a.polish, b.polish)
             XCTAssertLessThan(a.sculpt, b.sculpt)
             XCTAssertLessThan(a.fillSmooth, b.fillSmooth)
+            XCTAssertLessThan(a.drapeMM, b.drapeMM)
         }
         for p in MeshSettings.Preset.allCases { XCTAssertEqual(base.with(p).preset, p) }
         var custom = base
         custom.polish = 7
         XCTAssertNil(custom.preset)
-        // settings saved before sculpt/thin existed load as they were built: both off
+        // settings saved before sculpt/thin/drape existed load as they were built: all off
         let old = Data(#"{"neckCutCM":28,"radiusMM":2.25,"strength":0,"polish":0,"fillSmooth":10}"#.utf8)
         let dec = try? JSONDecoder().decode(MeshSettings.self, from: old)
         XCTAssertEqual(dec?.sculpt, 0)
         XCTAssertEqual(dec?.thinMM, 0)
+        XCTAssertEqual(dec?.drapeMM, 0)
         XCTAssertEqual(dec?.preset, .crisp)
     }
 

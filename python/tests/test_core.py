@@ -116,3 +116,27 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             f()
             print("ok", name)
+
+
+def test_drape_cleans_below_the_chin_only():
+    """mesh.drape: a 2 mm plate below the chin is removed, the same plate on the head is kept,
+    and the base (the cut) stays flat."""
+    from headscan.mesh import DRAPE_FROM, DRAPE_FULL, drape
+    vox, n, trunc = 0.001, 64, 0.004
+    g = (np.arange(n) + 0.5) * vox                       # up = +y
+    X, Y, Z = np.meshgrid(g, g, g, indexing="ij")
+    top = 0.032 + (DRAPE_FROM + DRAPE_FULL) / 2          # the ramp is centred in the grid
+    cut, y_head, y_body = 0.0025, 0.0555, 0.0085         # head plate above the ramp, body plate below
+    assert y_head > top - DRAPE_FROM and y_body < top - DRAPE_FULL
+    F = (np.maximum(np.abs(X - 0.032), np.abs(Z - 0.032)) - 0.010) / trunc   # 20 mm column
+    for yc in (y_head, y_body):                          # 2 mm plates sticking out of it
+        plate = np.maximum.reduce([np.abs(Y - yc) - 0.001, np.abs(X - 0.050) - 0.008, np.abs(Z - 0.032) - 0.008])
+        F = np.minimum(F, plate / trunc)
+    F = np.maximum(F, (cut - Y) / trunc).astype(np.float32)
+    out = drape(F, Y, top, cut, 3.0, trunc)
+    near = (np.abs(X - 0.050) < 0.004) & (np.abs(Z - 0.032) < 0.004)
+    head, body = near & (np.abs(Y - y_head) < 1e-4), near & (np.abs(Y - y_body) < 1e-4)
+    assert head.sum() > 10 and body.sum() > 10
+    assert (F[head] < 0).all() and np.array_equal(out[head], F[head])
+    assert (F[body] < 0).all() and (out[body] > 0).all()
+    assert (out[Y < cut] > 0).all() and (out[(Y > cut + 0.001) & (Y < cut + 0.003) & (np.abs(X - 0.032) < 0.005) & (np.abs(Z - 0.032) < 0.005)] < 0).all()

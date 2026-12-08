@@ -347,6 +347,8 @@ struct AdjustSheet: View {
                            note: "Evens out fine bumps without shrinking the head.")
                     slider("Filled areas", intBinding(\.fillSmooth), 0...60, 1, s.fillSmooth == 0 ? "Off" : "\(s.fillSmooth)",
                            note: "Extra smoothing on parts the camera never saw.")
+                    slider("Clothing", $s.drapeMM, 0...8, 0.5, s.drapeMM == 0 ? "Off" : String(format: "%g mm", s.drapeMM),
+                           note: "Below the chin: removes collar flaps and fabric clutter and smooths the rest, like a sculpted bust. The head is untouched.")
                 }
                 DisclosureGroup("Advanced") {
                     VStack(alignment: .leading, spacing: 14) {

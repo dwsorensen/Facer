@@ -98,9 +98,15 @@ screen; distance and pace come from the voice and haptic cues.
    default, raise it to keep the shoulders), and **Smoothing** has four presets (Crisp, Natural,
    Smooth, Soft) or fine control: *Radius* (blur of the distance field, mm), *Strength* (0 =
    only where data is thin, 100% = everywhere), *Polish* (Taubin passes: evens bumps without
-   shrinking) and *Filled areas* (extra smoothing where the camera never looked). Each change
-   re-meshes the stored volume in a second or two and is saved; new scans start with the last
-   settings used. The share button exports the STL (millimetres, z up, flat base at z = 0:
+   shrinking), *Filled areas* (extra smoothing where the camera never looked), *Sculpt*
+   (feature-preserving denoising: removes sensor speckle, keeps creases) and *Clothing* (below
+   the chin only: removes collar flaps and fabric clutter and smooths the rest, like a sculpted
+   bust). *Advanced*: *Thin bits* (removes flaps thinner than twice this) and *Detail grid*
+   (voxel of the second pass, 0.5–1.5 mm, default 0.75; right end = off). Each change
+   re-meshes the stored volume in a few seconds and is saved; new scans start with the last
+   settings used. After a scan the live (1.5 mm) model opens at once, then "Refining detail…"
+   runs the second pass (every saved frame re-aligned to the head, fused at the detail grid)
+   and the model reloads when it is done. The share button exports the STL (millimetres, z up, flat base at z = 0:
    ready for a slicer); ••• › *Rebuild from All Frames* fuses the saved frames again (the live
    model skips frames if the GPU falls behind).
 5. **Send the raw scan to the Mac.** In *Scans*, touch and hold a scan › *Share Scan Data
@@ -140,9 +146,10 @@ cd python && .venv/bin/python scripts/reconstruct.py ~/Downloads/20261207-153000
 | `Fusion/FusionShaders.swift` | Metal kernels (compiled at run time): undistort, edge mask, bilateral, pyramid, normals, TSDF integration, ray casting, ICP sums, closed field |
 | `Fusion/FusionSession.swift` | reads a session folder for fusion (intrinsics, distortion remap, gravity) |
 | `Fusion/FusionEngine.swift` | per-frame loop as in pipeline.py: prepare, pyramid, predict, coarse-to-fine ICP, integrate |
-| `Fusion/MeshExtractor.swift` | mesh.py port: closed field on the GPU, loop-traced marching cubes, largest observed part, smoothing of filled areas, STL/PLY; `MeshSettings` (cut, radius, strength, Taubin polish), `FusedVolume` protocol, `StoredVolume` (volume.bin) |
+| `Fusion/MeshExtractor.swift` | mesh.py port: closed field on the GPU, loop-traced marching cubes, largest observed part, smoothing of filled areas, STL/PLY; sculpt (bilateral normal filtering), thin-part opening, clothing finish (`drape_blend`); `MeshSettings`, `FusedVolume` protocol, `StoredVolume` (volume.bin) |
+| `Fusion/DetailPass.swift` | refine.py port: head-only re-alignment of every saved frame to the live model, fused into a finer grid cropped to the person; memory gate (coarsens the grid to fit half of the available memory) |
 | `Fusion/ModelScene.swift` | the viewer's SceneKit scene, shared with facerfuse: procedural studio light, soft key with shadows, rim, ambient occlusion; offscreen snapshots |
 | `FacerFuse/main.swift` | macOS command-line wrapper around `Fusion/` (see above) |
-| `FacerTests/` | orientation table, depth-view rotation, selfie mesh + PLY size, marching cubes watertightness, STL, contour smoothing, every display style + exclusion, neck-cut height, stored volume round trip, presets, smoothing |
+| `FacerTests/` | orientation table, depth-view rotation, selfie mesh + PLY size, marching cubes watertightness, STL, contour smoothing, every display style + exclusion, neck-cut height, stored volume round trip, presets, smoothing, detail-pass pose lookup and memory gate |
 | `Config/Base.xcconfig` | bundle id and signing; includes the gitignored `Config/Local.xcconfig` |
 | `project.yml` | XcodeGen spec, including the Info.plist keys (camera, motion, file sharing) |

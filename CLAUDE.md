@@ -19,7 +19,9 @@ python/headscan/     reconstruction library
   tsdf.py            volume integration + ray casting (numba, one voxel/pixel per thread)
   icp.py             projective point-to-plane ICP (numba pairing, 6x6 solve in numpy)
   pipeline.py        per-frame loop: clean depth -> pyramid -> predict -> ICP -> integrate
-  mesh.py            closed-surface extraction, neck cut, print-frame export
+  mesh.py            closed-surface extraction, neck cut, statue finish (sculpt, thin, drape), print frame
+  refine.py          second pass: head-only re-alignment to the finished model, finer re-fusion
+  prior.py           person-shaped fill of unseen space (radial map + skull/neck template)
   distortion.py      Apple lens-distortion lookup table -> pinhole depth
   synth/             procedural ground-truth head, TrueDepth-like sensor model, orbit generator
   evaluate.py, report.py, viz.py   benchmark metrics and figures
@@ -73,6 +75,9 @@ lives in `ios/Config/Local.xcconfig` (gitignored).
 * IMU vs capture timestamps being on the same clock (now converted explicitly; compare `t` and
   `imu_t` in a real session.json).
 * The sensor noise numbers in synth/sensor.py are assumptions, not measurements.
+* The detail pass on the phone (DetailPass.swift, after every scan): time and peak memory are
+  unmeasured; the memory gate assumes 20 bytes per fine voxel + 64 MB and half of
+  os_proc_available_memory. On the Mac (220024, 713 frames, 0.75 mm): 43 s, estimated peak 2.5 GB.
 
 ## Working style
 

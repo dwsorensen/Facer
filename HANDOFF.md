@@ -1,5 +1,61 @@
 # Handoff: Facer (formerly HeadScan) prototype
 
+## Update, Dec 8 2026 early morning: statue finish, detail pass, tracking gate
+
+Overnight goal: a clean, natural, printable "statue" from Daniel's two real scans
+(20261207-212542: t-shirt, full orbit; 20261207-220024: hood, about half the head seen).
+
+* **Tracking gate** (FusionEngine / pipeline.py). 220024 had a doubled face: from frame 645 ICP
+  locked onto wrong surfaces, jumping up to 14 cm per frame. A pose is now rejected if the head
+  centre moves > 4 cm or the camera turns > 15° from the prediction (× frames since the last
+  good pose, capped at 4); a rejected frame holds the last pose; frames with ICP RMS > 3 mm keep
+  their pose but are not fused. At reduced frame rates (live model skipping frames) the cap
+  matters: before it, 74 of 77 frames were lost after one rejection on 220024 at every 2nd frame.
+  facerfuse --live-skip 1/2/3, frames lost: 212542 8/4/4, 220024 10/14/2.
+* **Detail pass** (DetailPass.swift = refine.py). After a scan the live 1.5 mm model opens at
+  once; then every saved frame is re-aligned to it using only points within 15 cm of the head
+  centre (shoulders and hood move relative to the head), frames with RMS > 2.5 × median are
+  dropped, and the rest are fused into a 0.75 mm grid cropped to the person (neck cut + 4 cm
+  below the crown); twice. Median head fit: 212542 1.51 mm (Python 1.51), 220024 1.25 mm with
+  700/713 frames fused; 43 s on the Mac for 220024 (67 s for the whole scan: live fusion, detail
+  pass, mesh). Setting: Adjust › Advanced › Detail grid (0.5–1.5 mm, default 0.75).
+  Memory gate: peak ≈ 20 B per fine voxel + 64 MB must fit in half of
+  os_proc_available_memory, else the grid coarsens (a 1200 MB budget gives 0.96 mm on 220024;
+  0.75 mm unrestricted needs ~2.5 GB on 220024). **Unmeasured on the phone.**
+* **Unseen space**: the person-shaped prior is relaxed on 1.5 mm cells and up-sampled, then 32
+  full-resolution steps (the fine relax took 23 s at 0.75 mm; now the whole GPU field step,
+  relax + thin bits + clothing, takes 2.9 s on the Mac; p99 difference 0.13 mm on the surface).
+* **Statue finish** (MeshSettings; mesh.extract has the same options):
+  - *Sculpt* (default 20): bilateral normal filtering (Zheng et al. 2011) + vertex fit, then 5
+    Taubin passes (without them, smooth skin showed terraces). Removes speckle, keeps creases.
+  - *Thin bits* (2.25 mm): flat-ball opening of the field, kept only near voxels that changed
+    side, so smooth surfaces don't move. A closing (fills cracks) is off: on the synthetic head
+    it filled the brow/nose notch (face RMS 0.25 → 0.57 mm).
+  - *Clothing* (new, default 4 mm; mesh.drape): below the chin only (smoothstep from 22 to 26 cm
+    below the crown) an opening at 4 mm (two 2 mm balls each way) and a 3 mm Gaussian blur of the
+    field, then the cut again so the base stays flat. On 212542 it turns the ragged t-shirt edge
+    and rough neck into a clean bust; changes 7% of the surface by > 0.5 mm, the face not at all.
+    Metal vs Python on the same volume: median 0.015 mm, p99 0.4 mm. +1 s on the Mac. It also
+    trims the ragged outer 1–2 cm of the shoulders where the scan stops (bust 362 → 340 mm wide
+    on 220024), and on 220024 it opens one dark pit in the chest where it thinned a hood shell
+    (closing at 4 mm afterwards barely shrinks it, so it is not used).
+  - Synthetic head, 0.75 mm, true poses, face RMS: raw 0.084, sculpt 0.084, thin 0.104 mm.
+  - Meshing at 0.75 mm with everything on: 8.7–9.0 s on the Mac GPU.
+* Presets now: Crisp (all off), Natural (sculpt 8, clothing 2.5), **Smooth (default: sculpt 20,
+  clothing 4)**, Soft. Settings saved before these existed load with them off.
+
+**Open problems** (seen on the real scans):
+1. *Hood sponge on 220024*: behind the ear, 10–22 cm below the crown, partly seen hood fabric
+   becomes struts with holes. Cause: every surface seen from one side carries a solid band one
+   truncation distance deep behind it (the fine volume keeps the coarse truncation, ~6 mm),
+   thicker than what *Thin bits* removes, and the unseen space behind is only partly filled.
+   Closing at 4 mm does not fill it (holes > 8 mm); the region is above the chin, so *Clothing*
+   doesn't reach it; deleting sheets outside the prior's envelope would also delete ears. Options:
+   a smaller truncation in the fine volume (needs the full benchmark), or a confidence test on
+   one-sided sheets. Scanning with the hood down avoids it.
+2. Lumpy crown on 220024 (hood fabric); 212542's hair has small boxy notches along strand edges.
+3. Phone: detail-pass time and memory, half-precision volume storage if memory is tight.
+
 ## Update, Dec 7 2026 night: live fusion, model editor, display themes
 
 * **Live fusion.** While recording, each saved frame also goes to the GPU fusion

@@ -49,11 +49,15 @@ struct MeshSettings: Codable, Equatable {
     /// Remove solid thinner than twice this, mm (morphological opening of the field): flaps of
     /// hood or collar, fins at depth edges, stray strands. 0 = off.
     var thinMM = 2.25
+    /// Body finish below the chin (mesh.drape), mm: an opening at this radius removes collar
+    /// flaps and fabric clutter, then a blur smooths the clothing into simple drapery. The head
+    /// is untouched. 0 = off.
+    var drapeMM = 4.0
 
     init(neckCutCM: Double = 28.0, radiusMM: Double = 2.25, strength: Double = 0.0, polish: Int = 0,
-         fillSmooth: Int = 25, sculpt: Int = 20, thinMM: Double = 2.25) {
-        (self.neckCutCM, self.radiusMM, self.strength, self.polish, self.fillSmooth, self.sculpt, self.thinMM) =
-            (neckCutCM, radiusMM, strength, polish, fillSmooth, sculpt, thinMM)
+         fillSmooth: Int = 25, sculpt: Int = 20, thinMM: Double = 2.25, drapeMM: Double = 4.0) {
+        (self.neckCutCM, self.radiusMM, self.strength, self.polish, self.fillSmooth, self.sculpt, self.thinMM, self.drapeMM) =
+            (neckCutCM, radiusMM, strength, polish, fillSmooth, sculpt, thinMM, drapeMM)
     }
 
     // settings saved before `sculpt` existed decode with sculpt off (as they were built)
@@ -66,6 +70,7 @@ struct MeshSettings: Codable, Equatable {
         fillSmooth = try c.decode(Int.self, forKey: .fillSmooth)
         sculpt = try c.decodeIfPresent(Int.self, forKey: .sculpt) ?? 0
         thinMM = try c.decodeIfPresent(Double.self, forKey: .thinMM) ?? 0
+        drapeMM = try c.decodeIfPresent(Double.self, forKey: .drapeMM) ?? 0
     }
 
     enum Preset: String, CaseIterable, Identifiable {
@@ -78,10 +83,10 @@ struct MeshSettings: Codable, Equatable {
     func with(_ p: Preset) -> MeshSettings {
         var s = self
         switch p {
-        case .crisp: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt) = (2.25, 0.0, 0, 10, 0)
-        case .natural: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt) = (2.25, 0.0, 0, 15, 8)
-        case .smooth: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt) = (2.25, 0.0, 0, 25, 20)
-        case .soft: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt) = (3.0, 0.3, 10, 40, 30)
+        case .crisp: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt, s.drapeMM) = (2.25, 0.0, 0, 10, 0, 0)
+        case .natural: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt, s.drapeMM) = (2.25, 0.0, 0, 15, 8, 2.5)
+        case .smooth: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt, s.drapeMM) = (2.25, 0.0, 0, 25, 20, 4)
+        case .soft: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt, s.drapeMM) = (3.0, 0.3, 10, 40, 30, 6)
         }
         return s
     }
@@ -90,7 +95,7 @@ struct MeshSettings: Codable, Equatable {
     var preset: Preset? { Preset.allCases.first { with($0) == self } }
 
     /// mesh.py's behaviour with reconstruct.py's default 25 cm cut.
-    static let python = MeshSettings(neckCutCM: 25, radiusMM: 2.25, strength: 0, polish: 0, fillSmooth: 10, sculpt: 0, thinMM: 0)
+    static let python = MeshSettings(neckCutCM: 25, radiusMM: 2.25, strength: 0, polish: 0, fillSmooth: 10, sculpt: 0, thinMM: 0, drapeMM: 0)
 }
 
 /// A fused signed-distance volume on the GPU: the live engine's, or one read back from disk.
@@ -157,7 +162,8 @@ extension FusedVolume {
                                          minWeight: minWeight, freeWeight: Closing.freeWeight)
         guard let field = closedField(cut: cut, minWeight: minWeight, prior: prior, sigmaVox: settings.radiusMM / 1000 / vs,
                                       keep: Float(1 - min(max(settings.strength, 0), 1)),
-                                      openVox: settings.thinMM / 1000 / vs) else { return nil }
+                                      openVox: settings.thinMM / 1000 / vs, drapeVox: settings.drapeMM / 1000 / vs,
+                                      top: top) else { return nil }
         lap("prior + closed field")
         let F = field.contents().bindMemory(to: Float.self, capacity: nv)
         var mesh = MarchingCubes.extract(F, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs)
@@ -202,7 +208,7 @@ extension FusedVolume {
     /// mesh.closed_field on the GPU: unobserved -> solid where enclosed (Closing), Gaussian-blurred (fully where data is thin,
     /// by 1 - keep elsewhere), cut plane.
     private func closedField(cut: Double, minWeight: Float, prior: RadialMap?, sigmaVox: Double, keep: Float,
-                             openVox: Double = 0) -> MTLBuffer? {
+                             openVox: Double = 0, drapeVox: Double = 0, top: Double = 0) -> MTLBuffer? {
         let nx = Int(dims.x), ny = Int(dims.y), nz = Int(dims.z)
         let nv = nx * ny * nz
         guard let F = device.makeBuffer(length: nv * 4, options: .storageModeShared),
@@ -385,9 +391,57 @@ extension FusedVolume {
             e.dispatchThreads(grid, threadsPerThreadgroup: tg)
             e.endEncoding()
         }
+        let R = morphed ? A : B
+        if drapeVox >= 0.5 {
+            // mesh.drape: opening by n small balls each way, blur, blend in below the chin
+            let (X, Y) = morphed ? (B, F) : (A, F)
+            let n = max(1, Int((drapeVox / 3).rounded()))
+            var ball = MeshOps.ball(radius: drapeVox / Double(n))
+            var nb = Int32(ball.count)
+            let m = pipe("morph")
+            var src = R, dst = X
+            for mode in [0, 1] {
+                for _ in 0..<n {
+                    var dm = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), Int32(mode))
+                    let e = cb.makeComputeCommandEncoder()!
+                    e.setComputePipelineState(m)
+                    e.setBuffer(src, offset: 0, index: 0); e.setBuffer(dst, offset: 0, index: 1)
+                    e.setBytes(&dm, length: 16, index: 2); e.setBytes(&ball, length: ball.count * 16, index: 3)
+                    e.setBytes(&nb, length: 4, index: 4)
+                    e.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                    e.endEncoding()
+                    (src, dst) = (dst, dst === X ? Y : X)
+                }
+            }
+            let s = MeshOps.drapeBlur * drapeVox
+            let rd = min(Int(4 * s + 0.5), 60)
+            var dt = (-rd...rd).map { Float(exp(-0.5 * Double($0 * $0) / (s * s))) }
+            let dsum = dt.reduce(0, +)
+            dt = dt.map { $0 / dsum }
+            var r32 = Int32(rd)
+            for axis in 0..<3 {
+                var da = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), Int32(axis))
+                let e = cb.makeComputeCommandEncoder()!
+                e.setComputePipelineState(blur)
+                e.setBuffer(src, offset: 0, index: 0); e.setBuffer(dst, offset: 0, index: 1)
+                e.setBytes(&da, length: 16, index: 2); e.setBytes(&dt, length: dt.count * 4, index: 3)
+                e.setBytes(&r32, length: 4, index: 4)
+                e.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                e.endEncoding()
+                (src, dst) = (dst, dst === X ? Y : X)
+            }
+            var hb = SIMD4<Float>(Float(top - MeshOps.drapeFrom), Float(MeshOps.drapeFull - MeshOps.drapeFrom), 0, 0)
+            let e = cb.makeComputeCommandEncoder()!
+            e.setComputePipelineState(pipe("drape_blend"))
+            e.setBuffer(R, offset: 0, index: 0); e.setBuffer(src, offset: 0, index: 1)
+            e.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 2); e.setBytes(&upCut, length: 16, index: 3)
+            e.setBytes(&hb, length: 16, index: 4)
+            e.dispatchThreads(grid, threadsPerThreadgroup: tg)
+            e.endEncoding()
+        }
         cb.commit()
         cb.waitUntilCompleted()
-        return morphed ? A : B
+        return R
     }
 }
 
@@ -831,6 +885,8 @@ enum MeshOps {
 
     static let sculptPolish = 5
     static let closeFraction = 0.0      // mesh.CLOSE_FRACTION
+    // mesh.DRAPE_FROM, DRAPE_FULL (metres below the crown), DRAPE_BLUR
+    static let drapeFrom = 0.22, drapeFull = 0.26, drapeBlur = 0.75
 
     /// body(i) for i in 0..<n, in chunks across cores.
     static func parallel(_ n: Int, _ body: (Int) -> Void) {

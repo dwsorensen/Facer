@@ -659,6 +659,22 @@ kernel void morph(device const float* in [[buffer(0)]], device float* out [[buff
     out[(uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z)] = v;
 }
 
+// mesh.drape's blend: F <- mix(F, Fd, smoothstep below the chin), then the cut again (flat base).
+// hb: (height where it starts, ramp length).
+kernel void drape_blend(device float* F [[buffer(0)]], device const float* Fd [[buffer(1)]],
+                        constant VolP& vp [[buffer(2)]], constant float4& up_cut [[buffer(3)]],
+                        constant float4& hb [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
+    int nx = vp.dims.x, ny = vp.dims.y, nz = vp.dims.z;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    float3 ctr = vp.origin_voxel.xyz + (float3(x, y, z) + 0.5f) * vp.origin_voxel.w;
+    float h = dot(ctr, up_cut.xyz);
+    float b = clamp((hb.x - h) / hb.y, 0.0f, 1.0f);
+    b = b * b * (3.0f - 2.0f * b);
+    F[i] = max((1.0f - b) * F[i] + b * Fd[i], (up_cut.w - h) / vp.trunc_maxw_wobs_wfree.x);
+}
+
 // mesh.clean_thin's last step: the morphed field only within `r` voxels of a voxel whose side of
 // the surface changed (a flap removed, a crack filled); elsewhere the original, untouched.
 kernel void morph_select(device const float* F [[buffer(0)]], device const float* Fm [[buffer(1)]],
