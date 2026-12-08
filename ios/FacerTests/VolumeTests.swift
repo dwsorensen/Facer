@@ -79,6 +79,22 @@ final class VolumeTests: XCTestCase {
         XCTAssertLessThan(size.z, 300, "deeper than the body (mm): \(size)")
     }
 
+    func testFieldNormalsPointOutwardAndSurviveThePLY() throws {
+        let v = try FakeVolume()
+        let m = try XCTUnwrap(v.extractMesh(MeshSettings()))
+        let n = try XCTUnwrap(m.normals)
+        // on the head sphere (centre (0, -0.10, 0)) the normal is the radial direction
+        var worst: Float = 1
+        for (p, q) in zip(m.vertices, n) where p.y > -0.06 {
+            worst = min(worst, simd_dot(q, simd_normalize(p - SIMD3(0, -0.10, 0))))
+        }
+        XCTAssertGreaterThan(worst, 0.95, "normal vs radius: min cosine")
+        let back = try XCTUnwrap(FusedMesh(ply: m.plyData(), cutHeight: m.cutHeight, up: m.up))
+        XCTAssertEqual(back.normals?.count, n.count)
+        XCTAssertEqual(back.normals?[100], n[100])
+        XCTAssertEqual(back.vertices[100], m.vertices[100])
+    }
+
     func testPresetsAreDistinctAndRecognised() {
         let base = MeshSettings()
         XCTAssertEqual(base.preset, .crisp)

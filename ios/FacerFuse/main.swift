@@ -136,6 +136,14 @@ do {
             }
         }
         writePNG(strip.makeImage()!, "views.png")
+        // a large front view, and the same with face-averaged normals, to compare shading
+        ms.setView(azimuth: 0, elevation: 5)
+        if let im = ms.snapshot(width: 900, height: 1100, device: eng.device) { writePNG(im, "front.png") }
+        var plain = mesh
+        plain.normals = nil
+        let ps = ModelScene(mesh: plain)
+        ps.setView(azimuth: 0, elevation: 5)
+        if let im = ps.snapshot(width: 900, height: 1100, device: eng.device) { writePNG(im, "front_face_normals.png") }
         ms.coverage = true
         ms.setView(azimuth: 0, elevation: 5)
         if let im = ms.snapshot(width: tw, height: th, device: eng.device) { writePNG(im, "coverage.png") }

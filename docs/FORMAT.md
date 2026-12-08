@@ -14,6 +14,7 @@ layout. `python/headscan/session.py` reads it.
   model/               optional, written by the app's on-device fusion; readers ignore it
     head.stl           binary STL, millimetres, print frame (z up, base at z = 0, centred in x/y)
     head.ply           binary PLY, world frame, metres, per-vertex float "confidence" (0 = filled in)
+                       and, from 2026-12-07, nx ny nz (shading normal from the field gradient)
     info.json          triangles, size, hole-filled %, timing, up vector, cut height, mesh settings
     volume.bin         the fused volume, for re-meshing with other settings: "FCRV", uint32 header
                        length, JSON header (dims, origin, voxel, trunc, up), then Apple LZ4 frames of

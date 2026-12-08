@@ -16,8 +16,16 @@ struct FusedMesh {
     var confidence: [Float]            // 0 = hole-filled, 1 = well observed
     var cutHeight: Double
     var up: SIMD3<Double>
+    /// Shading normals from the distance field's gradient (as the live view shades); nil: from the faces.
+    var normals: [SIMD3<Float>]? = nil
 
     var isEmpty: Bool { faces.isEmpty }
+
+    /// What the viewer shades with.
+    func shadingNormals() -> [SIMD3<Float>] {
+        if let n = normals, n.count == vertices.count { return n }
+        return vertexNormals()
+    }
 }
 
 /// How to turn a volume into a mesh: where the base is cut, and how much to smooth.
@@ -132,9 +140,13 @@ extension FusedVolume {
         let upF = SIMD3<Float>(upN)
         let pinned = mesh.vertices.map { abs(Double(simd_dot($0, upF)) - cut) < 1.5 * vs }
         let adj = MeshOps.Adjacency(mesh)
+        let extracted = mesh.vertices
         if settings.fillSmooth > 0 { MeshOps.smoothUnconfident(&mesh, adj, confidence: c, pinned: pinned, iters: settings.fillSmooth) }
         if settings.polish > 0 { MeshOps.taubin(&mesh, adj, pinned: pinned, iters: settings.polish) }
-        return FusedMesh(vertices: mesh.vertices, faces: mesh.faces, confidence: c, cutHeight: cut, up: upN)
+        var out = FusedMesh(vertices: mesh.vertices, faces: mesh.faces, confidence: c, cutHeight: cut, up: upN)
+        out.normals = MeshOps.fieldNormals(F, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs,
+                                           vertices: mesh.vertices, extracted: extracted, faceNormals: out.vertexNormals())
+        return out
     }
 
     /// mesh.closed_field on the GPU: unobserved -> solid where enclosed (Closing), Gaussian-blurred (fully where data is thin,
@@ -536,6 +548,41 @@ enum MeshOps {
 
     /// Taubin lambda|mu smoothing (Taubin 1995): a shrinking step then an inflating one, so noise
     /// goes but the size and overall shape stay.
+    /// Unit normals from the gradient of the field the mesh was extracted from (trilinear,
+    /// central differences one voxel apart): smooth across triangles, like the live view's
+    /// ray-cast shading. Where smoothing moved a vertex off the extracted surface the field no
+    /// longer describes it, so the normal blends to the faces' (fully at half a voxel).
+    static func fieldNormals(_ F: UnsafePointer<Float>, nx: Int, ny: Int, nz: Int, origin: SIMD3<Double>, voxel: Double,
+                             vertices: [SIMD3<Float>], extracted: [SIMD3<Float>], faceNormals: [SIMD3<Float>]) -> [SIMD3<Float>] {
+        let org = SIMD3<Float>(origin), vs = Float(voxel)
+        func sample(_ g: SIMD3<Float>) -> Float {
+            let x = min(max(g.x, 0), Float(nx - 1)), y = min(max(g.y, 0), Float(ny - 1)), z = min(max(g.z, 0), Float(nz - 1))
+            let x0 = min(Int(x), nx - 2), y0 = min(Int(y), ny - 2), z0 = min(Int(z), nz - 2)
+            let tx = x - Float(x0), ty = y - Float(y0), tz = z - Float(z0)
+            func at(_ i: Int, _ j: Int, _ k: Int) -> Float { F[(i * ny + j) * nz + k] }
+            let c00 = at(x0, y0, z0) * (1 - tz) + at(x0, y0, z0 + 1) * tz
+            let c01 = at(x0, y0 + 1, z0) * (1 - tz) + at(x0, y0 + 1, z0 + 1) * tz
+            let c10 = at(x0 + 1, y0, z0) * (1 - tz) + at(x0 + 1, y0, z0 + 1) * tz
+            let c11 = at(x0 + 1, y0 + 1, z0) * (1 - tz) + at(x0 + 1, y0 + 1, z0 + 1) * tz
+            return ((c00 * (1 - ty) + c01 * ty) * (1 - tx) + (c10 * (1 - ty) + c11 * ty) * tx)
+        }
+        let out = UnsafeMutableBufferPointer<SIMD3<Float>>.allocate(capacity: vertices.count)
+        defer { out.deallocate() }
+        DispatchQueue.concurrentPerform(iterations: 16) { chunk in
+            for i in (vertices.count * chunk / 16)..<(vertices.count * (chunk + 1) / 16) {
+                let g = (vertices[i] - org) / vs - 0.5
+                let grad = SIMD3(sample(g + SIMD3(1, 0, 0)) - sample(g - SIMD3(1, 0, 0)),
+                                 sample(g + SIMD3(0, 1, 0)) - sample(g - SIMD3(0, 1, 0)),
+                                 sample(g + SIMD3(0, 0, 1)) - sample(g - SIMD3(0, 0, 1)))
+                let fn = faceNormals[i]
+                let t = min(simd_length(vertices[i] - extracted[i]) / (0.5 * vs), 1)
+                let n = simd_length(grad) > 1e-6 ? simd_normalize(simd_normalize(grad) * (1 - t) + fn * t) : fn
+                (out.baseAddress! + i).initialize(to: n.x.isFinite ? n : fn)
+            }
+        }
+        return Array(out)
+    }
+
     static func taubin(_ m: inout Mesh, _ adj: Adjacency, pinned: [Bool], iters: Int, lambda: Float = 0.5, mu: Float = -0.53) {
         var v = m.vertices
         for _ in 0..<iters {
@@ -585,7 +632,8 @@ extension FusedMesh {
         return d
     }
 
-    /// Binary PLY in world metres with per-vertex confidence (same frame as reconstruct.py's head.ply).
+    /// Binary PLY in world metres with per-vertex confidence and shading normal (same frame as
+    /// reconstruct.py's head.ply).
     func plyData() -> Data {
         var d = Data("""
         ply
@@ -596,15 +644,21 @@ extension FusedMesh {
         property float y
         property float z
         property float confidence
+        property float nx
+        property float ny
+        property float nz
         element face \(faces.count)
         property list uchar int vertex_indices
         end_header
 
         """.utf8)
         func put<T>(_ x: T) { withUnsafeBytes(of: x) { d.append(contentsOf: $0) } }
-        for (p, c) in zip(vertices, confidence) {
+        let nrm = shadingNormals()
+        for i in vertices.indices {
+            let p = vertices[i], n = nrm[i]
             put(p.x.bitPattern.littleEndian); put(p.y.bitPattern.littleEndian); put(p.z.bitPattern.littleEndian)
-            put(c.bitPattern.littleEndian)
+            put(confidence[i].bitPattern.littleEndian)
+            put(n.x.bitPattern.littleEndian); put(n.y.bitPattern.littleEndian); put(n.z.bitPattern.littleEndian)
         }
         for f in faces {
             put(UInt8(3)); put(Int32(f.x).littleEndian); put(Int32(f.y).littleEndian); put(Int32(f.z).littleEndian)
@@ -631,30 +685,40 @@ extension FusedMesh {
     init?(ply d: Data, cutHeight: Double, up: SIMD3<Double>) {
         guard let end = d.range(of: Data("end_header\n".utf8)),
               let header = String(data: d.subdata(in: 0..<end.lowerBound), encoding: .utf8) else { return nil }
-        var nv = 0, nf = 0
+        var nv = 0, nf = 0, vprops = 0, inVertex = false
         for line in header.split(separator: "\n") {
             let w = line.split(separator: " ")
-            if w.count == 3, w[0] == "element" { if w[1] == "vertex" { nv = Int(w[2]) ?? 0 } else if w[1] == "face" { nf = Int(w[2]) ?? 0 } }
+            if w.count == 3, w[0] == "element" {
+                inVertex = w[1] == "vertex"
+                if w[1] == "vertex" { nv = Int(w[2]) ?? 0 } else if w[1] == "face" { nf = Int(w[2]) ?? 0 }
+            } else if inVertex, w.count == 3, w[0] == "property", w[1] == "float" {
+                vprops += 1
+            }
         }
+        // 4 floats (x y z confidence) or, since normals were added, 7 (+ nx ny nz)
+        guard vprops == 4 || vprops == 7 else { return nil }
+        let stride = vprops * 4
         let start = end.upperBound
-        guard nv > 0, nf > 0, d.count - start >= nv * 16 + nf * 13 else { return nil }
+        guard nv > 0, nf > 0, d.count - start >= nv * stride + nf * 13 else { return nil }
         var v = [SIMD3<Float>](repeating: .zero, count: nv), c = [Float](repeating: 0, count: nv)
+        var n: [SIMD3<Float>]? = vprops == 7 ? [SIMD3<Float>](repeating: .zero, count: nv) : nil
         var f = [SIMD3<UInt32>](repeating: .zero, count: nf)
         d.withUnsafeBytes { raw in
             let base = raw.baseAddress! + start
             func fl(_ o: Int) -> Float { Float(bitPattern: UInt32(littleEndian: (base + o).loadUnaligned(as: UInt32.self))) }
             for i in 0..<nv {
-                let o = i * 16
+                let o = i * stride
                 v[i] = SIMD3(fl(o), fl(o + 4), fl(o + 8))
                 c[i] = fl(o + 12)
+                if vprops == 7 { n![i] = SIMD3(fl(o + 16), fl(o + 20), fl(o + 24)) }
             }
-            let fb = base + nv * 16
+            let fb = base + nv * stride
             for i in 0..<nf {
                 let o = i * 13 + 1
                 func ix(_ k: Int) -> UInt32 { UInt32(bitPattern: Int32(littleEndian: (fb + o + 4 * k).loadUnaligned(as: Int32.self))) }
                 f[i] = SIMD3(ix(0), ix(1), ix(2))
             }
         }
-        self.init(vertices: v, faces: f, confidence: c, cutHeight: cutHeight, up: up)
+        self.init(vertices: v, faces: f, confidence: c, cutHeight: cutHeight, up: up, normals: n)
     }
 }

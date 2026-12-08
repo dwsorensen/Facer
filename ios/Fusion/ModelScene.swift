@@ -131,7 +131,7 @@ final class ModelScene {
     // MARK: geometry
 
     static func geometries(_ mesh: FusedMesh) -> (clay: SCNGeometry, tinted: SCNGeometry) {
-        let normals = mesh.vertexNormals()
+        let normals = mesh.shadingNormals()
         func source<T>(_ a: [T], _ semantic: SCNGeometrySource.Semantic, components: Int) -> SCNGeometrySource {
             let data = a.withUnsafeBufferPointer { Data(buffer: $0) }
             return SCNGeometrySource(data: data, semantic: semantic, vectorCount: a.count, usesFloatComponents: true,
