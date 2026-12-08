@@ -68,6 +68,7 @@ final class CaptureController: NSObject, ObservableObject {
     private var uiThrottle = 0
     private var depthViewOn = false
     private var depthStyle = DepthStyle(rawValue: UserDefaults.standard.string(forKey: "depthStyle") ?? "") ?? .turbo
+    private var contour = ContourSettings.load()
     private var display = DepthDisplay(angle: 90, mirrored: true)
     private var orientationHint: OrientationHint?
     private var snapshotRequest: ((DepthSnapshot?) -> Void)?
@@ -215,8 +216,8 @@ final class CaptureController: NSObject, ObservableObject {
 
     // MARK: UI hooks
 
-    func setDepthStyle(_ style: DepthStyle) {
-        dataQueue.async { self.depthStyle = style }
+    func setDepthStyle(_ style: DepthStyle, contour: ContourSettings) {
+        dataQueue.async { self.depthStyle = style; self.contour = contour }
     }
 
     func setDepthView(_ on: Bool) {
@@ -330,8 +331,8 @@ extension CaptureController: AVCaptureDataOutputSynchronizerDelegate {
         guide.update(distance: stats.centerMedian, validFraction: stats.validFraction, motion: m, time: t)
 
         uiThrottle += 1
-        if depthViewOn, uiThrottle % 3 == 0 {
-            let img = DepthColormap.image(depth.depthDataMap, display: display, style: depthStyle)
+        if depthViewOn, uiThrottle % 2 == 0 {
+            let img = DepthColormap.image(depth.depthDataMap, display: display, style: depthStyle, contour: contour)
             DispatchQueue.main.async { self.depthImage = img }
         }
         if uiThrottle % 5 == 0 {

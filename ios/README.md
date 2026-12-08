@@ -66,24 +66,28 @@ manifold (unit test `MeshTests`). The Simulator's debug build took 58 s for the 
 
 ## Things to try
 
-1. **Depth view.** The layers icon at the top right swaps the camera picture for live depth;
-   the palette button picks the colours (Turbo, Viridis, Magma, Greyscale, or Contours: an
-   iso-depth line every 5 mm, every 5th one brighter). The bar under the distance is the scale,
-   70 cm (left) to 20 cm (right). Black is no data. Try hair, glasses, a black sweater, a window
-   behind you. Black patches are where the pipeline gets nothing.
-2. **3D selfie.** Hold the phone at arm's length and tap *3D selfie*. Drag to turn your face,
-   pinch to zoom. *Shape* shows it as grey clay, which makes the noise and the holes obvious.
-   The share button exports a coloured PLY in millimetres (opens in Preview, MeshLab, Blender).
-   If the profile looks squashed or stretched, the intrinsics are off: tell Claude.
+The main screen works like a camera app: the live depth view fills a 3:4 frame, and below it
+there are three buttons. **Left**: your scans (a cyan dot means a new one). **Centre**: play to
+start, stop to end; the ring around it fills as the scan goes round (two loops). **Right**:
+display settings. There is no text on screen; distance and pace come from the voice and haptic
+cues.
+
+1. **Depth colours.** The right-hand button opens a sheet with Turbo, Viridis, Magma, Greyscale
+   and Contours. Contours draws an iso-depth line every *Line spacing* (1–20 mm, every 5th line
+   brighter) after an edge-preserving *Smoothing* of the depth (0–10 px; it averages only
+   neighbours within 15 mm, so the face is not blended into the background). The same sheet
+   holds the scan mode (walk around / swivel chair). Black is no data: try hair, glasses, a
+   black sweater, a window behind you.
+2. **One frame in 3D.** *Scans* › ••• › *View one depth frame* shows a single frame as a mesh
+   you can turn (the old "3D selfie"); *Shape* shows it as grey clay.
 3. **A real scan.** Seat someone (or put a mannequin head, a ball or a box on a stool). Phone in
    portrait, screen toward them, 30 to 40 cm away. Pick **Walk around** (you circle them) or
-   **Swivel chair** (phone on a tripod, they turn slowly). Tap **Start scan** and follow the
+   **Swivel chair** (phone on a tripod, they turn slowly) in the settings sheet. Tap play and follow the
    voice: one loop at eye level, then a second loop with the phone higher, tilted down at the
    crown. The ring on screen fills as you go (two loops = 720°). Ticks every 10° (or every second
    in swivel mode); "Closer" / "Back" keeps you in the 25 to 45 cm band; "Slower" above 35°/s.
-   Tap **Stop**. A card says how it went.
-4. **Build the 3D model.** Tap *Build 3D model* on the card after a scan, or tap a scan in
-   *Scans*. It fuses every frame on the GPU, then shows the closed mesh: *Clay* for shape,
+   Tap stop.
+4. **Build the 3D model.** Tap a scan in *Scans*. It fuses every frame on the GPU, then shows the closed mesh: *Clay* for shape,
    *Coverage* to see what the camera never saw (orange, filled in). The ••• menu shares the STL
    (millimetres, z up, flat base at z = 0: ready for a slicer) or rebuilds. The model is saved in
    the scan folder (`model/`), so it opens instantly next time.
@@ -116,8 +120,8 @@ cd python && .venv/bin/python scripts/reconstruct.py ~/Downloads/20261207-153000
 | `Facer/SessionWriter.swift` | writes `depth/*.u16`, `color/*.jpg`, `session.json` (intrinsics scaled to the depth buffer, Apple distortion tables, IMU per frame, `camera_from_device` derived from the rotation coordinator) |
 | `Facer/MotionRecorder.swift` | 100 Hz CoreMotion ring buffer, nearest-sample lookup, yaw from gyro · gravity |
 | `Facer/ScanGuide.swift` | spoken and haptic cues: distance band, pace ticks, speed warning, loop progress |
-| `Facer/ContentView.swift` | mirrored preview / depth view with colour-map picker and legend, distance, progress ring, start/stop, summary card with *Build 3D model*; pauses the camera while a full-screen view is open |
-| `Facer/DepthColormap.swift` | depth colour maps (turbo, viridis, magma, grey, contours), rotated and mirrored like the preview |
+| `Facer/ContentView.swift` | camera-style main screen: live depth view (3:4), scans / play-stop with progress ring / settings; settings sheet (colour map, contour spacing and smoothing, scan mode); pauses the camera while Scans is open |
+| `Facer/DepthColormap.swift` | depth colour maps (turbo, viridis, magma, grey, contours with spacing and edge-preserving smoothing), rotated and mirrored like the preview |
 | `Facer/Selfie3D.swift` | depth frame → triangle mesh, SceneKit turntable viewer, PLY export; also loads a frame from a saved scan |
 | `Facer/ModelView.swift` | runs fusion on a saved scan (progress, cancel), stores `model/` in the scan folder, clay / coverage viewer, STL share |
 | `Facer/ScansView.swift` | scan list: tap to build/open the model; menu: share STL, share zip, one depth frame, delete |
@@ -126,6 +130,6 @@ cd python && .venv/bin/python scripts/reconstruct.py ~/Downloads/20261207-153000
 | `Fusion/FusionEngine.swift` | per-frame loop as in pipeline.py: prepare, pyramid, predict, coarse-to-fine ICP, integrate |
 | `Fusion/MeshExtractor.swift` | mesh.py port: closed field on the GPU, loop-traced marching cubes, largest observed part, smoothing of filled areas, STL/PLY |
 | `FacerFuse/main.swift` | macOS command-line wrapper around `Fusion/` (see above) |
-| `FacerTests/` | orientation table, depth-view rotation, selfie mesh + PLY size, marching cubes watertightness, STL |
+| `FacerTests/` | orientation table, depth-view rotation, selfie mesh + PLY size, marching cubes watertightness, STL, contour smoothing |
 | `Config/Base.xcconfig` | bundle id and signing; includes the gitignored `Config/Local.xcconfig` |
 | `project.yml` | XcodeGen spec, including the Info.plist keys (camera, motion, file sharing) |

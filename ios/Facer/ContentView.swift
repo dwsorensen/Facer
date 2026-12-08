@@ -1,5 +1,6 @@
-// Main screen. The screen faces the person being scanned, so it shows big, simple things
-// they can read (distance, progress ring) and large buttons for the operator.
+// Main screen, laid out like a camera app: the live depth view in a 3:4 frame, and three
+// controls under it. Left: scans. Centre: start / stop (the ring fills as the scan goes round).
+// Right: depth colours. Distance and pace come from the voice and haptic cues, not text.
 
 import AVFoundation
 import SwiftUI
@@ -7,233 +8,197 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var capture = CaptureController()
     @Environment(\.scenePhase) private var scenePhase
-    @State private var mode: ScanGuide.Mode = .orbit
-    @State private var showDepth = false
-    @State private var selfie: SelfieItem?
-    @State private var showScans = false
-    @State private var grabbing = false
-    @State private var model: ModelItem?
+    @AppStorage("scanMode") private var mode: ScanGuide.Mode = .orbit
     @AppStorage("depthStyle") private var depthStyle: DepthStyle = .turbo
+    @AppStorage(ContourSettings.stepKey) private var contourStepMM = 5.0
+    @AppStorage(ContourSettings.smoothKey) private var contourSmoothPx = 2
+    @State private var showScans = false
+    @State private var showSettings = false
+    @State private var newScan = false
 
     /// Two loops make a full scan.
     private var targetDegrees: Double { 360 * Double(capture.guide.loops) }
+    private var contour: ContourSettings { ContourSettings(stepMM: contourStepMM, smoothPx: contourSmoothPx) }
 
     var body: some View {
         ZStack {
-            CameraPreview(capture: capture)
-                .ignoresSafeArea()
-            if showDepth, let img = capture.depthImage {
-                GeometryReader { geo in
-                    Image(decorative: img, scale: 1)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                }
-                .ignoresSafeArea()
-            }
-            Rectangle()
-                .fill((capture.inRange ? Color.green : Color.orange).opacity(showDepth ? 0 : 0.18))
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+            // The preview layer stays (hidden under black): the rotation coordinator that orients
+            // the depth view and the saved frames is tied to it.
+            CameraPreview(capture: capture).ignoresSafeArea()
+            Color.black.ignoresSafeArea()
 
-            VStack(spacing: 14) {
-                topBar
-                distanceReadout
-                if showDepth && !capture.isRecording { legend }
-                if capture.isRecording { progressRing }
-                Spacer()
-                if let s = capture.lastSummary, !capture.isRecording { summaryCard(s) }
+            VStack(spacing: 0) {
+                depthFrame
+                Spacer(minLength: 0)
                 controls
+                    .padding(.bottom, 18)
             }
-            .padding(.vertical, 24)
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            capture.setDepthView(true)
+            capture.setDepthStyle(depthStyle, contour: contour)
             capture.start()
         }
         .onDisappear { capture.stop() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { capture.resume() }
         }
-        .onChange(of: showDepth) { _, on in capture.setDepthView(on) }
-        .onChange(of: depthStyle) { _, s in capture.setDepthStyle(s) }
-        .onChange(of: coverOpen) { _, open in
-            // the camera and the GPU fusion would compete; nothing to see behind a full-screen view anyway
-            if open { capture.stop() } else { capture.start() }
+        .onChange(of: depthStyle) { _, s in capture.setDepthStyle(s, contour: contour) }
+        .onChange(of: contour) { _, c in capture.setDepthStyle(depthStyle, contour: c) }
+        .onChange(of: capture.isRecording) { was, now in if was && !now { newScan = true } }
+        .onChange(of: showScans) { _, open in
+            // the camera and the GPU fusion would compete; nothing to see behind the list anyway
+            if open { newScan = false; capture.stop() } else { capture.start() }
         }
-        .fullScreenCover(item: $selfie) { item in SelfieView(snapshot: item.snapshot, title: item.title) }
-        .fullScreenCover(item: $model) { item in ModelView(scan: item.scan) }
         .sheet(isPresented: $showScans) { ScansView() }
+        .sheet(isPresented: $showSettings) {
+            DepthSettingsView(style: $depthStyle, stepMM: $contourStepMM, smoothPx: $contourSmoothPx, mode: $mode)
+                .presentationDetents([.height(320)])
+                .presentationBackground(.ultraThinMaterial)
+        }
     }
 
-    private var coverOpen: Bool { model != nil || showScans || selfie != nil }
-
-    // MARK: pieces
-
-    private var topBar: some View {
-        HStack(spacing: 10) {
-            if capture.isRecording {
-                Text("Hold still").font(.system(size: 36, weight: .bold))
+    private var depthFrame: some View {
+        ZStack {
+            Color.black
+            if let img = capture.depthImage {
+                Image(decorative: img, scale: 1)
+                    .resizable()
+                    .scaledToFit()
             } else {
-                Text("Facer").font(.system(size: 30, weight: .heavy, design: .rounded))
-            }
-            Spacer()
-            if showDepth {
-                Menu {
-                    Picker("Colours", selection: $depthStyle) {
-                        ForEach(DepthStyle.allCases) { s in Text(s.name).tag(s) }
-                    }
-                } label: {
-                    Image(systemName: "paintpalette.fill")
-                        .font(.title3)
-                        .frame(width: 40, height: 32)
-                        .background(.ultraThinMaterial, in: Capsule())
-                }
-                .tint(.white)
-            }
-            Picker("View", selection: $showDepth) {
-                Image(systemName: "camera").tag(false)
-                Image(systemName: "square.stack.3d.down.forward").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 110)
-        }
-        .padding(.horizontal)
-    }
-
-    /// Colour scale of the depth view, far to near.
-    private var legend: some View {
-        VStack(spacing: 3) {
-            RoundedRectangle(cornerRadius: 4)
-                .fill(LinearGradient(colors: depthStyle.stops, startPoint: .leading, endPoint: .trailing))
-                .frame(width: 220, height: 8)
-            HStack {
-                Text(String(format: "%.0f cm", DepthColormap.far * 100))
-                Spacer()
-                Text(depthStyle == .contours ? String(format: "lines every %.0f mm", DepthColormap.contourStep * 1000) : depthStyle.name)
-                Spacer()
-                Text(String(format: "%.0f cm", DepthColormap.near * 100))
-            }
-            .font(.caption2.monospacedDigit())
-            .frame(width: 220)
-        }
-        .padding(8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private var distanceReadout: some View {
-        Text(capture.distanceText)
-            .font(.system(size: 64, weight: .heavy, design: .rounded))
-            .monospacedDigit()
-            .foregroundStyle(capture.inRange ? Color.green : Color.orange)
-            .shadow(color: .black.opacity(0.6), radius: 6)
-    }
-
-    private var progressRing: some View {
-        let f = min(capture.progressDegrees / targetDegrees, 1)
-        return ZStack {
-            Circle().stroke(Color.white.opacity(0.2), lineWidth: 14)
-            Circle()
-                .trim(from: 0, to: f)
-                .stroke(f >= 1 ? Color.green : Color.cyan, style: StrokeStyle(lineWidth: 14, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-                .animation(.easeOut(duration: 0.2), value: f)
-            VStack(spacing: 2) {
-                Text("\(Int(capture.progressDegrees))°").font(.title.bold().monospacedDigit())
-                Text("\(capture.savedFrames) frames").font(.caption.monospacedDigit())
-            }
-        }
-        .frame(width: 150, height: 150)
-        .shadow(color: .black.opacity(0.5), radius: 6)
-    }
-
-    private func summaryCard(_ s: ScanSummary) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Scan saved").font(.headline)
-                Spacer()
-                Button { capture.lastSummary = nil } label: { Image(systemName: "xmark.circle.fill") }
+                // only shown until the first depth frame: "Starting camera…", or why it can't
+                Text(capture.status)
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
-            }
-            Text(String(format: "%d frames in %.0f s • %.0f° turned • depth locked %.0f%%",
-                        s.frames, s.seconds, s.degrees, s.depthLockFraction * 100))
-                .font(.subheadline.monospacedDigit())
-            Text(verdict(s)).font(.subheadline).foregroundStyle(.secondary)
-            if let url = capture.lastSessionURL {
-                Button { model = ModelItem(scan: url) } label: {
-                    Label("Build 3D model", systemImage: "cube.fill")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.cyan)
+                    .multilineTextAlignment(.center)
+                    .padding()
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding()
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-        .padding(.horizontal)
-    }
-
-    private func verdict(_ s: ScanSummary) -> String {
-        if s.frames < 60 { return "Very short: aim for two full loops (about 40 s)." }
-        if s.depthLockFraction < 0.8 { return "Lost the head often: stay 25–45 cm away." }
-        if mode == .orbit && s.degrees < 600 { return "Less than two loops: some of the head may be missing." }
-        return "Looks complete."
+        .aspectRatio(3.0 / 4.0, contentMode: .fit)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 8)
     }
 
     private var controls: some View {
-        VStack(spacing: 12) {
-            if !capture.isRecording {
-                Picker("Mode", selection: $mode) {
+        HStack {
+            sideButton("square.stack.3d.up.fill", dot: newScan) { showScans = true }
+            Spacer()
+            shutter
+            Spacer()
+            sideButton("paintpalette.fill", dot: false) { showSettings = true }
+        }
+        .padding(.horizontal, 40)
+    }
+
+    private func sideButton(_ icon: String, dot: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 46, height: 46)
+                .background(Color.white.opacity(0.14), in: Circle())
+                .overlay(alignment: .topTrailing) {
+                    if dot { Circle().fill(Color.cyan).frame(width: 10, height: 10).offset(x: -2, y: 2) }
+                }
+        }
+        .opacity(capture.isRecording ? 0 : 1)
+        .disabled(capture.isRecording)
+        .animation(.easeInOut(duration: 0.2), value: capture.isRecording)
+    }
+
+    /// Play to start; while recording, a stop square inside a ring that fills with the loops.
+    private var shutter: some View {
+        let f = capture.isRecording ? min(capture.progressDegrees / targetDegrees, 1) : 0
+        return Button { capture.toggleRecording(mode: mode) } label: {
+            ZStack {
+                Circle().stroke(Color.white.opacity(capture.isRecording ? 0.25 : 0.9), lineWidth: 4)
+                Circle()
+                    .trim(from: 0, to: f)
+                    .stroke(f >= 1 ? Color.green : Color.cyan, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.easeOut(duration: 0.2), value: f)
+                if capture.isRecording {
+                    RoundedRectangle(cornerRadius: 6).fill(Color.red).frame(width: 26, height: 26)
+                } else {
+                    Circle().fill(Color.white).padding(7)
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(.black)
+                        .offset(x: 2)
+                }
+            }
+            .frame(width: 72, height: 72)
+            .animation(.easeInOut(duration: 0.15), value: capture.isRecording)
+        }
+        .disabled(!capture.cameraReady)
+        .opacity(capture.cameraReady ? 1 : 0.35)
+    }
+}
+
+/// Colour map for the depth view, contour options, scan mode.
+struct DepthSettingsView: View {
+    @Binding var style: DepthStyle
+    @Binding var stepMM: Double
+    @Binding var smoothPx: Int
+    @Binding var mode: ScanGuide.Mode
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(DepthStyle.allCases) { s in swatch(s) }
+                    }
+                    .padding(.horizontal)
+                }
+                if style == .contours {
+                    VStack(alignment: .leading, spacing: 14) {
+                        slider("Line spacing", value: $stepMM, range: 1...20, step: 0.5,
+                               label: String(format: stepMM < 10 ? "%.1f mm" : "%.0f mm", stepMM))
+                        slider("Smoothing", value: Binding(get: { Double(smoothPx) }, set: { smoothPx = Int($0.rounded()) }),
+                               range: 0...10, step: 1, label: smoothPx == 0 ? "off" : "\(smoothPx) px")
+                    }
+                    .padding(.horizontal)
+                }
+                Picker("Scan mode", selection: $mode) {
                     Text("Walk around").tag(ScanGuide.Mode.orbit)
                     Text("Swivel chair").tag(ScanGuide.Mode.swivel)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
-                Text(capture.status)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal)
             }
-            Button(action: { capture.toggleRecording(mode: mode) }) {
-                Text(capture.isRecording ? "Stop" : "Start scan")
-                    .font(.title.bold())
-                    .frame(maxWidth: .infinity, minHeight: 84)
-                    .background(capture.isRecording ? Color.red : Color.blue)
-                    .foregroundStyle(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 22))
-            }
-            .disabled(!capture.cameraReady)
-            .opacity(capture.cameraReady ? 1 : 0.4)
-            .padding(.horizontal)
-            if !capture.isRecording {
-                HStack(spacing: 12) {
-                    Button(action: grabSelfie) {
-                        Label(grabbing ? "Hold still…" : "3D selfie", systemImage: "face.smiling")
-                            .frame(maxWidth: .infinity, minHeight: 52)
-                    }
-                    .disabled(!capture.cameraReady || grabbing)
-                    Button(action: { showScans = true }) {
-                        Label("Scans", systemImage: "folder")
-                            .frame(maxWidth: .infinity, minHeight: 52)
-                    }
-                }
-                .font(.headline)
-                .buttonStyle(.bordered)
-                .tint(.white)
-                .padding(.horizontal)
-            }
+            .padding(.vertical, 20)
         }
+        .animation(.easeInOut(duration: 0.2), value: style)
     }
 
-    private func grabSelfie() {
-        grabbing = true
-        capture.takeSnapshot { snap in
-            grabbing = false
-            if let snap { selfie = SelfieItem(snapshot: snap) }
+    private func swatch(_ s: DepthStyle) -> some View {
+        Button { style = s } label: {
+            VStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(LinearGradient(colors: s.stops, startPoint: .leading, endPoint: .trailing))
+                    .overlay {
+                        if s == .contours {
+                            HStack(spacing: 6) { ForEach(0..<6, id: \.self) { i in Rectangle().fill(i % 5 == 0 ? Color.yellow : Color.teal).frame(width: 1.5) } }
+                        }
+                    }
+                    .frame(width: 62, height: 40)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(s == style ? Color.white : .clear, lineWidth: 2.5))
+                Text(s.name).font(.caption).foregroundStyle(s == style ? .primary : .secondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func slider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).font(.subheadline)
+                Spacer()
+                Text(label).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: step)
         }
     }
 }

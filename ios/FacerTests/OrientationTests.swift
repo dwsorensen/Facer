@@ -97,3 +97,45 @@ final class SelfieMeshTests: XCTestCase {
         XCTAssertEqual(ply.count, headerLen + 15 * m.positions.count + 13 * m.triangleCount)
     }
 }
+
+final class ContourTests: XCTestCase {
+    /// Noisy sphere 35 cm away in front of a wall: contours render, and smoothing removes
+    /// most of the noise-driven line pixels without losing the rings.
+    func testContoursWithSmoothing() throws {
+        let w = 640, h = 480
+        var pb: CVPixelBuffer?
+        CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_DepthFloat32, nil, &pb)
+        let buf = try XCTUnwrap(pb)
+        CVPixelBufferLockBaseAddress(buf, [])
+        let p = CVPixelBufferGetBaseAddress(buf)!.assumingMemoryBound(to: Float32.self)
+        let stride = CVPixelBufferGetBytesPerRow(buf) / 4
+        var rng = SystemRandomNumberGenerator()
+        for y in 0..<h { for x in 0..<w {
+            let dx = Float(x - 320) / 430, dy = Float(y - 240) / 430      // ray slopes, fx ~ 430
+            // sphere radius 9 cm centred 44 cm away, else a wall at 70 cm
+            let b = 0.44 / sqrt(1 + dx * dx + dy * dy)
+            let c2 = 0.44 * 0.44 - b * b
+            var z: Float = 0.7
+            if c2 < 0.09 * 0.09 { z = (b - sqrt(0.09 * 0.09 - c2)) / sqrt(1 + dx * dx + dy * dy) }
+            z += Float.random(in: -0.0008...0.0008, using: &rng)
+            p[y * stride + x] = z
+        } }
+        CVPixelBufferUnlockBaseAddress(buf, [])
+        func linePixels(_ img: CGImage) -> Int {
+            let data = img.dataProvider!.data! as Data
+            return data.withUnsafeBytes { r in r.bindMemory(to: UInt32.self).filter { $0 == 0xFF_C8_B4_3C || $0 == 0xFF_A0_F0_FF }.count }
+        }
+        let d = DepthDisplay(angle: 90, mirrored: true)
+        let raw = try XCTUnwrap(DepthColormap.image(buf, display: d, style: .contours, contour: ContourSettings(stepMM: 2, smoothPx: 0)))
+        let smooth = try XCTUnwrap(DepthColormap.image(buf, display: d, style: .contours, contour: ContourSettings(stepMM: 2, smoothPx: 4)))
+        let nRaw = linePixels(raw), nSmooth = linePixels(smooth)
+        let dir = FileManager.default.temporaryDirectory
+        for (name, img) in [("contours_raw", raw), ("contours_smooth", smooth)] {
+            let rep = UIImage(cgImage: img).pngData()!
+            try rep.write(to: dir.appendingPathComponent("\(name).png"))
+        }
+        print("CONTOUR_PNG_DIR \(dir.path) raw \(nRaw) smooth \(nSmooth)")
+        XCTAssertGreaterThan(nSmooth, 500)          // the rings are there
+        XCTAssertLessThan(nSmooth, nRaw / 2)        // and the noise speckle is mostly gone
+    }
+}

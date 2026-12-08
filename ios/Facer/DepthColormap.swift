@@ -40,12 +40,28 @@ enum DepthStyle: String, CaseIterable, Identifiable {
     }
 }
 
+/// Contours mode: line spacing and how much the depth is smoothed before drawing them.
+struct ContourSettings: Equatable {
+    var stepMM: Double = 5          // a line every stepMM, every 5th one brighter
+    var smoothPx: Int = 2           // radius of the edge-preserving blur, depth pixels (0 = off)
+
+    static let stepKey = "contourStepMM", smoothKey = "contourSmoothPx"
+    static func load() -> ContourSettings {
+        let d = UserDefaults.standard
+        var c = ContourSettings()
+        if d.object(forKey: stepKey) != nil { c.stepMM = d.double(forKey: stepKey) }
+        if d.object(forKey: smoothKey) != nil { c.smoothPx = d.integer(forKey: smoothKey) }
+        return c
+    }
+}
+
 enum DepthColormap {
     /// Depth range mapped onto the colour scale, metres.
     static var near: Float = 0.20
     static var far: Float = 0.70
-    /// Contours mode: a line every `contourStep`, every 5th one brighter.
-    static let contourStep: Float = 0.005
+    /// Neighbours further than this in depth are not averaged together and get no contour line
+    /// between them (silhouettes).
+    static let edgeJump: Float = 0.015
 
     private static func make(_ f: (Double) -> (Double, Double, Double)) -> [UInt32] {
         (0..<256).map { i in
@@ -86,24 +102,31 @@ enum DepthColormap {
 
     /// Renders `buf` (DepthFloat32) rotated clockwise by `display.angle` and then mirrored
     /// horizontally if `display.mirrored`, i.e. the same way the camera preview is drawn.
-    static func image(_ buf: CVPixelBuffer, display: DepthDisplay, style: DepthStyle = .turbo) -> CGImage? {
+    static func image(_ buf: CVPixelBuffer, display: DepthDisplay, style: DepthStyle = .turbo,
+                      contour: ContourSettings = ContourSettings()) -> CGImage? {
         CVPixelBufferLockBaseAddress(buf, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
         let w = CVPixelBufferGetWidth(buf), h = CVPixelBufferGetHeight(buf)
         let stride = CVPixelBufferGetBytesPerRow(buf) / MemoryLayout<Float32>.size
-        guard let base = CVPixelBufferGetBaseAddress(buf)?.assumingMemoryBound(to: Float32.self) else { return nil }
+        guard let raw = CVPixelBufferGetBaseAddress(buf)?.assumingMemoryBound(to: Float32.self) else { return nil }
+        let contours = style == .contours
+        // contours: copy the depth (dense rows) and smooth it, so the lines are not just noise
+        var work: [Float] = []
+        if contours {
+            work = [Float](repeating: 0, count: w * h)
+            for y in 0..<h { for x in 0..<w { let d = raw[y * stride + x]; work[y * w + x] = d.isFinite && d > 0 ? d : 0 } }
+            if contour.smoothPx > 0 { smooth(&work, w: w, h: h, radius: min(contour.smoothPx, 12)) }
+        }
         let angle = ((display.angle % 360) + 360) % 360
         let swap = angle == 90 || angle == 270
         let W = swap ? h : w, H = swap ? w : h
         var out = [UInt32](repeating: 0xFF00_0000, count: W * H)
         let scale = 255 / (far - near)
         let lut = style.lut
-        let contours = style == .contours
-        let inv = 1 / contourStep
-        @inline(__always) func level(_ d: Float) -> Int { d.isFinite && d > 0 ? Int(d * inv) : Int.min }
+        let inv = Float(1000 / max(contour.stepMM, 0.2))
+        @inline(__always) func level(_ d: Float) -> Int { Int(d * inv) }
         for y in 0..<h {
-            let row = base + y * stride
-            let below = y + 1 < h ? row + stride : nil
+            let row = raw + y * stride
             for x in 0..<w {
                 let d = row[x]
                 guard d.isFinite, d > 0 else { continue }
@@ -118,19 +141,55 @@ enum DepthColormap {
                 let k = Int(max(0, min(255, (far - d) * scale)))   // near -> 255 (hot end), far -> 0
                 var c = lut[k]
                 if contours {
-                    // a line where this pixel and its right or lower neighbour are on different levels
-                    // (skipped across silhouettes, where the jump is more than a few levels)
-                    let l = level(d)
-                    let lr = x + 1 < w ? level(row[x + 1]) : l
-                    let lb = below.map { level($0[x]) } ?? l
-                    for n in [lr, lb] where n != Int.min && n != l && abs(n - l) <= 3 {
-                        c = max(n, l) % 5 == 0 ? lineMajor : lineMinor
+                    // a line where this pixel and its right or lower neighbour are on different
+                    // levels (not across silhouettes)
+                    let ds = work[y * w + x]
+                    if ds > 0 {
+                        let l = level(ds)
+                        @inline(__always) func check(_ dn: Float) {
+                            guard dn > 0, abs(dn - ds) < edgeJump else { return }
+                            let n = level(dn)
+                            if n != l { c = max(n, l) % 5 == 0 ? lineMajor : lineMinor }
+                        }
+                        if x + 1 < w { check(work[y * w + x + 1]) }
+                        if y + 1 < h { check(work[(y + 1) * w + x]) }
                     }
                 }
                 out[Y * W + X] = c
             }
         }
         let data = out.withUnsafeBytes { Data($0) }
+        return makeImage(data, W, H)
+    }
+
+    /// Edge-preserving box blur (rows, then columns): averages valid neighbours within
+    /// `edgeJump` of the centre pixel, so the face is smoothed but not blended into the background.
+    static func smooth(_ d: inout [Float], w: Int, h: Int, radius r: Int) {
+        var tmp = d
+        for pass in 0..<2 {
+            let src = pass == 0 ? d : tmp
+            var dst = src
+            src.withUnsafeBufferPointer { s in
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let c = s[y * w + x]
+                        guard c > 0 else { continue }
+                        var sum: Float = 0, n: Float = 0
+                        for t in -r...r {
+                            let (xx, yy) = pass == 0 ? (x + t, y) : (x, y + t)
+                            guard xx >= 0, xx < w, yy >= 0, yy < h else { continue }
+                            let v = s[yy * w + xx]
+                            if v > 0 && abs(v - c) < edgeJump { sum += v; n += 1 }
+                        }
+                        dst[y * w + x] = sum / n
+                    }
+                }
+            }
+            if pass == 0 { tmp = dst } else { d = dst }
+        }
+    }
+
+    private static func makeImage(_ data: Data, _ W: Int, _ H: Int) -> CGImage? {
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         return CGImage(width: W, height: H, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: W * 4,
                        space: CGColorSpaceCreateDeviceRGB(),
