@@ -9,7 +9,7 @@ targets:
   HeadScan:
     type: application
     platform: iOS
-    sources: [HeadScan]
+    sources: [HeadScan, Fusion]
     info:
       path: HeadScan/Info.plist
       properties:
@@ -39,6 +39,16 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.0"
+  FacerFuse:                     # Mac command-line tool: the app's GPU fusion, for checking against Python
+    type: tool
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources: [Fusion, FacerFuse]
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        PRODUCT_NAME: facerfuse
+        CODE_SIGN_IDENTITY: "-"
 schemes:
   HeadScan:
     build:

@@ -1,0 +1,441 @@
+// On-device KinectFusion-style reconstruction: Metal port of python/headscan/pipeline.py.
+//
+// Per frame: clean the depth, build a 3-level tracking pyramid, ray-cast the fused model from
+// the previous pose, align the new frame to it with point-to-plane ICP (GPU sums, 6x6 solve on
+// the CPU in double), and integrate it into a 256^3 truncated signed distance volume.
+// Python stays the reference implementation; FacerFuse (macOS) runs this on a saved session so
+// the two can be compared.
+
+import Foundation
+import Metal
+import simd
+
+struct FusionParams {
+    var voxel = 0.0015                // 1.5 mm voxels
+    var volumeSize = 0.384            // 256 voxels per side
+    var trunc = 0.006
+    var zMin = 0.15
+    var zMax = 0.80
+    var edgeRelJump = 0.03
+    var edgeRadius = 1
+    var iters = [4, 5, 8]             // coarse -> fine
+    var distThr = [0.03, 0.02, 0.012]
+    var cosThr = 0.7
+    var huber = 0.003
+    var sigmaData = 0.0015
+    var headCenterOffset = 0.08       // metres behind frame 0's face points
+    var crownMargin = 0.06            // volume top this far above the highest point in frame 0
+    var maxWeight = 64.0
+}
+
+struct FrameInfo {
+    var ok: Bool
+    var pairs: Int
+    var rmsMetres: Double
+}
+
+enum FusionError: Error, CustomStringConvertible {
+    case noMetal, shader(String), emptyFirstFrame
+    var description: String {
+        switch self {
+        case .noMetal: return "No Metal GPU available"
+        case .shader(let s): return "Shader: \(s)"
+        case .emptyFirstFrame: return "The first frame has no depth in range (15–80 cm)"
+        }
+    }
+}
+
+// GPU-side parameter structs; layouts match FusionShaders.
+struct IntrGPU { var fx, fy, cx, cy: Float; var w, h, p0, p1: Int32 }
+struct PoseGPU { var r0, r1, r2: SIMD4<Float> }
+struct VolGPU { var originVoxel: SIMD4<Float>; var dims: SIMD4<Int32>; var params: SIMD4<Float> }
+struct PrepGPU { var zmin, zmax, relJump: Float; var radius: Int32 }
+struct IcpGPU { var distThr, cosThr, huber: Float; var n: Int32; var pivot: SIMD4<Float> }
+
+extension FusionIntrinsics {
+    var gpu: IntrGPU {
+        IntrGPU(fx: Float(fx), fy: Float(fy), cx: Float(cx), cy: Float(cy), w: Int32(width), h: Int32(height), p0: 0, p1: 0)
+    }
+}
+
+func poseGPU(_ T: simd_double4x4) -> PoseGPU {
+    func row(_ i: Int) -> SIMD4<Float> { SIMD4(Float(T[0][i]), Float(T[1][i]), Float(T[2][i]), Float(T[3][i])) }
+    return PoseGPU(r0: row(0), r1: row(1), r2: row(2))
+}
+
+final class FusionEngine {
+    let params: FusionParams
+    let intr: FusionIntrinsics
+    let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private var pso: [String: MTLComputePipelineState] = [:]
+
+    // volume
+    let dims: SIMD3<Int32>
+    private(set) var origin = SIMD3<Double>(0, 0, 0)
+    let tsdf: MTLBuffer
+    let weight: MTLBuffer
+
+    // per-frame image buffers
+    private let rawBuf, undistBuf, trackBuf, fuseBuf, smoothBuf: MTLBuffer
+    private let edgeBuf, remapBuf: MTLBuffer
+    private var levelDepth: [MTLBuffer] = []          // fine -> coarse: 1/2, 1/4, 1/8 resolution
+    private var levelV: [MTLBuffer] = [], levelN: [MTLBuffer] = []
+    private var modelV: [MTLBuffer] = [], modelN: [MTLBuffer] = []
+    private var levelIntr: [FusionIntrinsics] = []
+    private let partialBuf: MTLBuffer
+
+    // state
+    private(set) var poses: [simd_double4x4] = []
+    private(set) var infos: [FrameInfo] = []
+    private(set) var up = SIMD3<Double>(0, 1, 0)
+    private(set) var pivot = SIMD3<Double>(0, 0, 0)
+    private var tPrev = matrix_identity_double4x4
+    private var velocity = matrix_identity_double4x4
+
+    init(intrinsics: FusionIntrinsics, remap: [Int32], params: FusionParams = FusionParams(), device: MTLDevice? = nil) throws {
+        guard let dev = device ?? MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { throw FusionError.noMetal }
+        self.device = dev
+        self.queue = q
+        self.params = params
+        self.intr = intrinsics
+        let lib: MTLLibrary
+        do { lib = try dev.makeLibrary(source: FusionShaders.source, options: nil) } catch { throw FusionError.shader("\(error)") }
+        for name in ["undistort", "edge_mask", "invalidate", "bilateral", "downsample", "vertex_normal",
+                     "integrate", "raycast", "icp_accumulate", "closed_init", "blur_axis", "blend_cut"] {
+            guard let f = lib.makeFunction(name: name) else { throw FusionError.shader("missing \(name)") }
+            pso[name] = try dev.makeComputePipelineState(function: f)
+        }
+
+        let n = Int32((params.volumeSize / params.voxel).rounded())
+        dims = SIMD3(n, n, n)
+        let nv = Int(n) * Int(n) * Int(n)
+        func buf(_ bytes: Int) -> MTLBuffer { dev.makeBuffer(length: max(bytes, 16), options: .storageModeShared)! }
+        tsdf = buf(nv * 4)
+        weight = buf(nv * 4)
+
+        let np = intrinsics.width * intrinsics.height
+        rawBuf = buf(np * 4); undistBuf = buf(np * 4); trackBuf = buf(np * 4); fuseBuf = buf(np * 4); smoothBuf = buf(np * 4)
+        edgeBuf = buf(np)
+        remapBuf = dev.makeBuffer(bytes: remap, length: remap.count * 4, options: .storageModeShared)!
+        var s = 0.5
+        for _ in 0..<params.iters.count {
+            let k = intrinsics.scaled(s)
+            let m = k.width * k.height
+            levelIntr.append(k)
+            levelDepth.append(buf(m * 4))
+            levelV.append(buf(m * 16)); levelN.append(buf(m * 16))
+            modelV.append(buf(m * 16)); modelN.append(buf(m * 16))
+            s *= 0.5
+        }
+        let maxGroups = (levelIntr[0].width * levelIntr[0].height + 127) / 128
+        partialBuf = buf(maxGroups * 29 * 4)
+        reset()
+    }
+
+    func reset() {
+        let n = Int(dims.x) * Int(dims.y) * Int(dims.z)
+        let t = tsdf.contents().bindMemory(to: Float.self, capacity: n)
+        let w = weight.contents().bindMemory(to: Float.self, capacity: n)
+        for i in 0..<n { t[i] = 1; w[i] = 0 }
+        poses = []; infos = []
+        velocity = matrix_identity_double4x4
+    }
+
+    var volGPU: VolGPU {
+        VolGPU(originVoxel: SIMD4(Float(origin.x), Float(origin.y), Float(origin.z), Float(params.voxel)),
+               dims: SIMD4(dims.x, dims.y, dims.z, 0),
+               params: SIMD4(Float(params.trunc), Float(params.maxWeight), 1.0, 0.5))
+    }
+
+    // MARK: - dispatch helpers
+
+    private func encode(_ cb: MTLCommandBuffer, _ name: String, _ size: (Int, Int, Int), _ setup: (MTLComputeCommandEncoder) -> Void) {
+        let enc = cb.makeComputeCommandEncoder()!
+        let p = pso[name]!
+        enc.setComputePipelineState(p)
+        setup(enc)
+        let tw = p.threadExecutionWidth
+        let th = max(1, min(p.maxTotalThreadsPerThreadgroup / tw, size.1 > 1 ? 8 : 1))
+        enc.dispatchThreads(MTLSize(width: size.0, height: size.1, depth: size.2),
+                            threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
+        enc.endEncoding()
+    }
+
+    private func run(_ body: (MTLCommandBuffer) -> Void) {
+        let cb = queue.makeCommandBuffer()!
+        body(cb)
+        cb.commit()
+        cb.waitUntilCompleted()
+    }
+
+    // MARK: - per-frame stages
+
+    /// Raw depth (metres, distorted) -> trackBuf (cleaned) and fuseBuf (with free space).
+    private func encodePrepare(_ cb: MTLCommandBuffer, raw: [Float]) {
+        raw.withUnsafeBytes { rawBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        let w = intr.width, h = intr.height
+        var n = Int32(w * h)
+        var size = SIMD2<Int32>(Int32(w), Int32(h))
+        var prep = PrepGPU(zmin: Float(params.zMin), zmax: Float(params.zMax), relJump: Float(params.edgeRelJump),
+                           radius: Int32(params.edgeRadius))
+        encode(cb, "undistort", (w * h, 1, 1)) { e in
+            e.setBuffer(rawBuf, offset: 0, index: 0); e.setBuffer(remapBuf, offset: 0, index: 1)
+            e.setBuffer(undistBuf, offset: 0, index: 2); e.setBytes(&n, length: 4, index: 3)
+        }
+        encode(cb, "edge_mask", (w, h, 1)) { e in
+            e.setBuffer(undistBuf, offset: 0, index: 0); e.setBuffer(edgeBuf, offset: 0, index: 1)
+            e.setBytes(&prep, length: MemoryLayout<PrepGPU>.size, index: 2); e.setBytes(&size, length: 8, index: 3)
+        }
+        encode(cb, "invalidate", (w, h, 1)) { e in
+            e.setBuffer(undistBuf, offset: 0, index: 0); e.setBuffer(edgeBuf, offset: 0, index: 1)
+            e.setBuffer(trackBuf, offset: 0, index: 2); e.setBuffer(fuseBuf, offset: 0, index: 3)
+            e.setBytes(&prep, length: MemoryLayout<PrepGPU>.size, index: 4); e.setBytes(&size, length: 8, index: 5)
+        }
+    }
+
+    /// trackBuf -> bilateral -> 1/2, 1/4, 1/8 depth + vertex/normal maps (pipeline.pyramid).
+    private func encodePyramid(_ cb: MTLCommandBuffer) {
+        var size = SIMD2<Int32>(Int32(intr.width), Int32(intr.height))
+        var jump: Float = 0.01
+        encode(cb, "bilateral", (intr.width, intr.height, 1)) { e in
+            e.setBuffer(trackBuf, offset: 0, index: 0); e.setBuffer(smoothBuf, offset: 0, index: 1)
+            e.setBytes(&size, length: 8, index: 2)
+        }
+        var src = smoothBuf
+        var srcSize = size
+        for l in 0..<levelIntr.count {
+            let k = levelIntr[l]
+            var inSize = srcSize
+            let dst = levelDepth[l]
+            let s0 = src
+            encode(cb, "downsample", (k.width, k.height, 1)) { e in
+                e.setBuffer(s0, offset: 0, index: 0); e.setBuffer(dst, offset: 0, index: 1)
+                e.setBytes(&inSize, length: 8, index: 2); e.setBytes(&jump, length: 4, index: 3)
+            }
+            var kg = k.gpu
+            encode(cb, "vertex_normal", (k.width, k.height, 1)) { e in
+                e.setBuffer(dst, offset: 0, index: 0); e.setBuffer(levelV[l], offset: 0, index: 1)
+                e.setBuffer(levelN[l], offset: 0, index: 2); e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 3)
+                e.setBytes(&jump, length: 4, index: 4)
+            }
+            src = dst
+            srcSize = SIMD2(Int32(k.width), Int32(k.height))
+        }
+    }
+
+    private func encodeRaycast(_ cb: MTLCommandBuffer, pose T: simd_double4x4) {
+        var wc = poseGPU(T)
+        var vp = volGPU
+        var z = SIMD2<Float>(Float(params.zMin), Float(params.zMax))
+        for l in 0..<levelIntr.count {
+            var kg = levelIntr[l].gpu
+            encode(cb, "raycast", (levelIntr[l].width, levelIntr[l].height, 1)) { e in
+                e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1)
+                e.setBuffer(modelV[l], offset: 0, index: 2); e.setBuffer(modelN[l], offset: 0, index: 3)
+                e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 4)
+                e.setBytes(&wc, length: MemoryLayout<PoseGPU>.size, index: 5)
+                e.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 6)
+                e.setBytes(&z, length: 8, index: 7)
+            }
+        }
+    }
+
+    private func encodeIntegrate(_ cb: MTLCommandBuffer, pose T: simd_double4x4) {
+        var cw = poseGPU(T.inverse)
+        var vp = volGPU
+        var kg = intr.gpu
+        encode(cb, "integrate", (Int(dims.z), Int(dims.y), 1)) { e in
+            e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1)
+            e.setBuffer(fuseBuf, offset: 0, index: 2)
+            e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 3)
+            e.setBytes(&cw, length: MemoryLayout<PoseGPU>.size, index: 4)
+            e.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 5)
+        }
+    }
+
+    /// One ICP accumulation at pyramid level `l` (coarse-first index into the reversed lists).
+    private func icpSums(level l: Int, T: simd_double4x4, modelCW: simd_double4x4, distThr: Double) -> [Double] {
+        let k = levelIntr[l]
+        let n = k.width * k.height
+        let groups = (n + 127) / 128
+        var t = poseGPU(T), m = poseGPU(modelCW), kg = k.gpu
+        var ip = IcpGPU(distThr: Float(distThr), cosThr: Float(params.cosThr), huber: Float(params.huber), n: Int32(n),
+                        pivot: SIMD4(Float(pivot.x), Float(pivot.y), Float(pivot.z), 0))
+        run { cb in
+            let e = cb.makeComputeCommandEncoder()!
+            e.setComputePipelineState(pso["icp_accumulate"]!)
+            e.setBuffer(levelV[l], offset: 0, index: 0); e.setBuffer(levelN[l], offset: 0, index: 1)
+            e.setBuffer(modelV[l], offset: 0, index: 2); e.setBuffer(modelN[l], offset: 0, index: 3)
+            e.setBytes(&t, length: MemoryLayout<PoseGPU>.size, index: 4)
+            e.setBytes(&m, length: MemoryLayout<PoseGPU>.size, index: 5)
+            e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 6)
+            e.setBytes(&ip, length: MemoryLayout<IcpGPU>.size, index: 7)
+            e.setBuffer(partialBuf, offset: 0, index: 8)
+            e.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            e.endEncoding()
+        }
+        let p = partialBuf.contents().bindMemory(to: Float.self, capacity: groups * 29)
+        var acc = [Double](repeating: 0, count: 29)
+        for g in 0..<groups { for c in 0..<29 { acc[c] += Double(p[g * 29 + c]) } }
+        return acc
+    }
+
+    // MARK: - public API
+
+    /// Start a reconstruction from the first frame: world frame from gravity, volume placement.
+    func begin(depth raw: [Float], gravityCamera g: SIMD3<Double>?) throws {
+        reset()
+        run { cb in encodePrepare(cb, raw: raw) }
+        let T0 = FusionMath.gravityAlignedFrame(g ?? SIMD3(0, 1, 0))
+        let R = simd_double3x3(columns: (SIMD3(T0[0][0], T0[0][1], T0[0][2]), SIMD3(T0[1][0], T0[1][1], T0[1][2]),
+                                         SIMD3(T0[2][0], T0[2][1], T0[2][2])))
+        // frame-0 points in the world frame
+        let d = trackBuf.contents().bindMemory(to: Float.self, capacity: intr.width * intr.height)
+        var xs: [Double] = [], ys: [Double] = [], zs: [Double] = []
+        for v in 0..<intr.height {
+            for u in 0..<intr.width {
+                let z = Double(d[v * intr.width + u])
+                guard z > 0 else { continue }
+                let c = SIMD3((Double(Float(u) - Float(intr.cx)) / intr.fx) * z, (Double(Float(v) - Float(intr.cy)) / intr.fy) * z, z)
+                let p = R * c
+                xs.append(p.x); ys.append(p.y); zs.append(p.z)
+            }
+        }
+        guard !xs.isEmpty else { throw FusionError.emptyFirstFrame }
+        let c = SIMD3(FusionMath.median(xs), FusionMath.median(ys), FusionMath.median(zs) + params.headCenterOffset)
+        let top = FusionMath.percentile(ys, 99.5)
+        let half = params.volumeSize / 2
+        let center = SIMD3(c.x, top + params.crownMargin - half, c.z)
+        origin = center - SIMD3(repeating: half)
+        pivot = SIMD3(c.x, top - 0.10, c.z)
+        up = SIMD3(0, 1, 0)
+        run { cb in encodeIntegrate(cb, pose: T0) }
+        poses = [T0]
+        infos = [FrameInfo(ok: true, pairs: 0, rmsMetres: 0)]
+        tPrev = T0
+        velocity = matrix_identity_double4x4
+    }
+
+    /// Track and fuse one more frame. Returns what the tracker found.
+    @discardableResult
+    func add(depth raw: [Float]) -> FrameInfo {
+        let tPred = velocity * tPrev
+        run { cb in
+            encodePrepare(cb, raw: raw)
+            encodePyramid(cb)
+            encodeRaycast(cb, pose: tPrev)
+        }
+        var T = tPred
+        let modelCW = tPrev.inverse
+        var info = FrameInfo(ok: true, pairs: 0, rmsMetres: 0)
+        let s2 = params.sigmaData * params.sigmaData
+        // levels are stored fine -> coarse; iterate coarse -> fine
+        outer: for (step, l) in (0..<levelIntr.count).reversed().enumerated() {
+            for _ in 0..<params.iters[step] {
+                let acc = icpSums(level: l, T: T, modelCW: modelCW, distThr: params.distThr[step])
+                let n = acc[28]
+                if n < 50 {
+                    info = FrameInfo(ok: false, pairs: Int(n), rmsMetres: 0)
+                    break outer
+                }
+                var A = [Double](repeating: 0, count: 36), b = [Double](repeating: 0, count: 6)
+                var c = 0
+                for i in 0..<6 { for j in i..<6 { A[i * 6 + j] = acc[c] / s2; A[j * 6 + i] = acc[c] / s2; c += 1 } }
+                for i in 0..<6 { b[i] = acc[21 + i] / s2 }
+                let tr = (0..<6).reduce(0.0) { $0 + A[$1 * 6 + $1] }
+                for i in 0..<6 { A[i * 6 + i] += 1e-6 * tr / 6 }
+                guard let xi = FusionMath.solve6(A, b.map { -$0 }) else {
+                    info = FrameInfo(ok: false, pairs: Int(n), rmsMetres: 0)
+                    break outer
+                }
+                let dR = FusionMath.expSO3(SIMD3(xi[0], xi[1], xi[2]))
+                let R = dR * FusionMath.rotation(T)
+                let t = dR * (FusionMath.translation(T) - pivot) + pivot + SIMD3(xi[3], xi[4], xi[5])
+                T = FusionMath.pose(R, t)
+                info = FrameInfo(ok: true, pairs: Int(n), rmsMetres: (acc[27] / n).squareRoot())
+                if simd_length(SIMD3(xi[0], xi[1], xi[2])) < 1e-6 && simd_length(SIMD3(xi[3], xi[4], xi[5])) < 1e-6 { break }
+            }
+        }
+        if !info.ok {
+            T = tPred      // lost: keep the prediction and don't fuse this frame
+        } else {
+            run { cb in encodeIntegrate(cb, pose: T) }
+            velocity = T * tPrev.inverse
+        }
+        tPrev = T
+        poses.append(T)
+        infos.append(info)
+        return info
+    }
+}
+
+// MARK: - small linear algebra
+
+enum FusionMath {
+    static func rotation(_ T: simd_double4x4) -> simd_double3x3 {
+        simd_double3x3(columns: (SIMD3(T[0][0], T[0][1], T[0][2]), SIMD3(T[1][0], T[1][1], T[1][2]), SIMD3(T[2][0], T[2][1], T[2][2])))
+    }
+    static func translation(_ T: simd_double4x4) -> SIMD3<Double> { SIMD3(T[3][0], T[3][1], T[3][2]) }
+    static func pose(_ R: simd_double3x3, _ t: SIMD3<Double>) -> simd_double4x4 {
+        simd_double4x4(columns: (SIMD4(R.columns.0, 0), SIMD4(R.columns.1, 0), SIMD4(R.columns.2, 0), SIMD4(t, 1)))
+    }
+
+    /// World<-camera0: world y = up (against gravity), z = camera 0's view direction made horizontal.
+    static func gravityAlignedFrame(_ gCam: SIMD3<Double>) -> simd_double4x4 {
+        let up = -simd_normalize(gCam)
+        var fwd = SIMD3<Double>(0, 0, 1) - up * up.z
+        if simd_length(fwd) < 1e-3 { fwd = SIMD3<Double>(1, 0, 0) - up * up.x }
+        fwd = simd_normalize(fwd)
+        let x = simd_cross(up, fwd)
+        // rows are the world axes in camera coordinates
+        let R = simd_double3x3(rows: [x, up, fwd])
+        return pose(R, .zero)
+    }
+
+    static func expSO3(_ w: SIMD3<Double>) -> simd_double3x3 {
+        let th = simd_length(w)
+        if th < 1e-12 { return matrix_identity_double3x3 }
+        let k = w / th
+        let K = simd_double3x3(rows: [SIMD3(0, -k.z, k.y), SIMD3(k.z, 0, -k.x), SIMD3(-k.y, k.x, 0)])
+        return matrix_identity_double3x3 + sin(th) * K + (1 - cos(th)) * (K * K)
+    }
+
+    /// Gaussian elimination with partial pivoting for the 6x6 normal equations.
+    static func solve6(_ Ain: [Double], _ bin: [Double]) -> [Double]? {
+        var A = Ain, b = bin
+        for c in 0..<6 {
+            var p = c
+            for r in (c + 1)..<6 where abs(A[r * 6 + c]) > abs(A[p * 6 + c]) { p = r }
+            if abs(A[p * 6 + c]) < 1e-300 { return nil }
+            if p != c {
+                for k in 0..<6 { A.swapAt(c * 6 + k, p * 6 + k) }
+                b.swapAt(c, p)
+            }
+            for r in (c + 1)..<6 {
+                let f = A[r * 6 + c] / A[c * 6 + c]
+                if f == 0 { continue }
+                for k in c..<6 { A[r * 6 + k] -= f * A[c * 6 + k] }
+                b[r] -= f * b[c]
+            }
+        }
+        var x = [Double](repeating: 0, count: 6)
+        for r in stride(from: 5, through: 0, by: -1) {
+            var s = b[r]
+            for k in (r + 1)..<6 { s -= A[r * 6 + k] * x[k] }
+            x[r] = s / A[r * 6 + r]
+        }
+        return x
+    }
+
+    /// numpy.percentile with linear interpolation.
+    static func percentile(_ a: [Double], _ q: Double) -> Double {
+        let s = a.sorted()
+        let pos = q / 100 * Double(s.count - 1)
+        let i = Int(pos.rounded(.down)), f = pos - Double(i)
+        return i + 1 < s.count ? s[i] * (1 - f) + s[i + 1] * f : s[i]
+    }
+
+    static func median(_ a: [Double]) -> Double { percentile(a, 50) }
+}

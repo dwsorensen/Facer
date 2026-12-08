@@ -20,3 +20,6 @@ ios/HeadScan.xcodeproj/
 ios/HeadScan/Info.plist
 # personal signing settings
 ios/Config/Local.xcconfig
+# reconstructions of real (personal) scans stay local
+python/out/scan_*/
+python/out/*/poses.json

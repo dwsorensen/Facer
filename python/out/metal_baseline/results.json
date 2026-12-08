@@ -1,0 +1,39 @@
+{
+  "frames": 380,
+  "drift_max_mm": 1.589,
+  "drift_final_mm": 0.71,
+  "rot_drift_max_deg": 0.249,
+  "surface_error_mm": {
+    "skin (observed)": {
+      "rms": 0.108,
+      "mean": 0.079,
+      "median": 0.064,
+      "p95": 0.194,
+      "max": 1.937,
+      "n": 104117
+    },
+    "hair (observed)": {
+      "rms": 0.157,
+      "mean": 0.125,
+      "median": 0.107,
+      "p95": 0.301,
+      "max": 0.822,
+      "n": 78409
+    },
+    "hole-filled": {
+      "rms": 2.291,
+      "mean": 1.719,
+      "median": 1.37,
+      "p95": 5.248,
+      "max": 7.566,
+      "n": 5488
+    }
+  },
+  "skin_signed_bias_mm": 0.008,
+  "hole_filled_area_fraction": 0.0292,
+  "completeness_within_1mm": 0.9798,
+  "completeness_within_2mm": 0.9908,
+  "watertight": true,
+  "mesh_triangles": 186116,
+  "mesh_volume_cm3": 4116.9
+}
