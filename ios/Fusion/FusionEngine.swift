@@ -12,7 +12,9 @@ import simd
 
 struct FusionParams {
     var voxel = 0.0015                // 1.5 mm voxels
-    var volumeSize = 0.384            // 256 voxels per side
+    /// Volume extent x (across), y (up), z (along frame 0's view), metres. The default is taller
+    /// than wide so a neck cut low enough to keep the shoulders fits: 272 x 320 x 272 voxels.
+    var volumeSize = SIMD3<Double>(0.48, 0.51, 0.48)   // wide enough for shoulders; 320 x 340 x 320 voxels
     var trunc = 0.006
     var zMin = 0.15
     var zMax = 0.80
@@ -26,6 +28,13 @@ struct FusionParams {
     var headCenterOffset = 0.08       // metres behind frame 0's face points
     var crownMargin = 0.06            // volume top this far above the highest point in frame 0
     var maxWeight = 64.0
+
+    /// The Python pipeline's defaults (256^3 cube), for like-for-like comparisons.
+    static var pythonReference: FusionParams {
+        var p = FusionParams()
+        p.volumeSize = SIMD3(repeating: 0.384)
+        return p
+    }
 }
 
 struct FrameInfo {
@@ -65,7 +74,7 @@ func poseGPU(_ T: simd_double4x4) -> PoseGPU {
 }
 
 final class FusionEngine {
-    let params: FusionParams
+    private(set) var params: FusionParams
     let intr: FusionIntrinsics
     let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -85,6 +94,7 @@ final class FusionEngine {
     private var modelV: [MTLBuffer] = [], modelN: [MTLBuffer] = []
     private var levelIntr: [FusionIntrinsics] = []
     private let partialBuf: MTLBuffer
+    private var previewV: MTLBuffer!, previewN: MTLBuffer!, previewRGBA: MTLBuffer!
 
     // state
     private(set) var poses: [simd_double4x4] = []
@@ -103,14 +113,14 @@ final class FusionEngine {
         let lib: MTLLibrary
         do { lib = try dev.makeLibrary(source: FusionShaders.source, options: nil) } catch { throw FusionError.shader("\(error)") }
         for name in ["undistort", "edge_mask", "invalidate", "bilateral", "downsample", "vertex_normal",
-                     "integrate", "raycast", "icp_accumulate", "closed_init", "blur_axis", "blend_cut"] {
+                     "integrate", "raycast", "icp_accumulate", "clear_volume", "shade"] {
             guard let f = lib.makeFunction(name: name) else { throw FusionError.shader("missing \(name)") }
             pso[name] = try dev.makeComputePipelineState(function: f)
         }
 
-        let n = Int32((params.volumeSize / params.voxel).rounded())
-        dims = SIMD3(n, n, n)
-        let nv = Int(n) * Int(n) * Int(n)
+        let n = (params.volumeSize / params.voxel).rounded(.toNearestOrAwayFromZero)
+        dims = SIMD3(Int32(n.x), Int32(n.y), Int32(n.z))
+        let nv = Int(dims.x) * Int(dims.y) * Int(dims.z)
         func buf(_ bytes: Int) -> MTLBuffer { dev.makeBuffer(length: max(bytes, 16), options: .storageModeShared)! }
         tsdf = buf(nv * 4)
         weight = buf(nv * 4)
@@ -131,16 +141,62 @@ final class FusionEngine {
         }
         let maxGroups = (levelIntr[0].width * levelIntr[0].height + 127) / 128
         partialBuf = buf(maxGroups * 29 * 4)
+        let m0 = levelIntr[0].width * levelIntr[0].height
+        previewV = buf(m0 * 16); previewN = buf(m0 * 16); previewRGBA = buf(m0 * 4)
         reset()
     }
 
+    /// Empty volume, no frames (on the GPU: 2 x 95 MB would take a while on the CPU).
     func reset() {
-        let n = Int(dims.x) * Int(dims.y) * Int(dims.z)
-        let t = tsdf.contents().bindMemory(to: Float.self, capacity: n)
-        let w = weight.contents().bindMemory(to: Float.self, capacity: n)
-        for i in 0..<n { t[i] = 1; w[i] = 0 }
+        var n = UInt32(Int(dims.x) * Int(dims.y) * Int(dims.z))
+        run { cb in
+            encode(cb, "clear_volume", (Int(n), 1, 1)) { e in
+                e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1)
+                e.setBytes(&n, length: 4, index: 2)
+            }
+        }
         poses = []; infos = []
         velocity = matrix_identity_double4x4
+        tPrev = matrix_identity_double4x4
+    }
+
+    /// Depth beyond this is free space ("exclude beyond"); takes effect from the next frame.
+    func setMaxDepth(_ z: Double) { params.zMax = max(z, params.zMin + 0.05) }
+
+    /// The most recent camera pose (world <- camera).
+    var currentPose: simd_double4x4 { tPrev }
+    var previewSize: (width: Int, height: Int) { (levelIntr[0].width, levelIntr[0].height) }
+
+    /// The model as seen from `pose`, shaded like clay, at half the depth resolution, in the
+    /// depth buffer's native orientation. Thinly observed surface is tinted blue (coverage).
+    /// RGBA bytes, black where there is no surface.
+    func renderPreview(pose T: simd_double4x4) -> [UInt32] {
+        var wc = poseGPU(T)
+        var vp = volGPU
+        var z = SIMD2<Float>(Float(params.zMin), Float(params.zMax))
+        var kg = levelIntr[0].gpu
+        let k = levelIntr[0]
+        let t = FusionMath.translation(T)
+        var cam = SIMD4<Float>(Float(t.x), Float(t.y), Float(t.z), 0)
+        run { cb in
+            encode(cb, "raycast", (k.width, k.height, 1)) { e in
+                e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1)
+                e.setBuffer(previewV, offset: 0, index: 2); e.setBuffer(previewN, offset: 0, index: 3)
+                e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 4)
+                e.setBytes(&wc, length: MemoryLayout<PoseGPU>.size, index: 5)
+                e.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 6)
+                e.setBytes(&z, length: 8, index: 7)
+            }
+            encode(cb, "shade", (k.width, k.height, 1)) { e in
+                e.setBuffer(previewV, offset: 0, index: 0); e.setBuffer(previewN, offset: 0, index: 1)
+                e.setBuffer(weight, offset: 0, index: 2); e.setBuffer(previewRGBA, offset: 0, index: 3)
+                e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 4)
+                e.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 5)
+                e.setBytes(&cam, length: 16, index: 6)
+            }
+        }
+        let n = k.width * k.height
+        return Array(UnsafeBufferPointer(start: previewRGBA.contents().bindMemory(to: UInt32.self, capacity: n), count: n))
     }
 
     var volGPU: VolGPU {
@@ -308,8 +364,8 @@ final class FusionEngine {
         let c = SIMD3(FusionMath.median(xs), FusionMath.median(ys), FusionMath.median(zs) + params.headCenterOffset)
         let top = FusionMath.percentile(ys, 99.5)
         let half = params.volumeSize / 2
-        let center = SIMD3(c.x, top + params.crownMargin - half, c.z)
-        origin = center - SIMD3(repeating: half)
+        let center = SIMD3(c.x, top + params.crownMargin - half.y, c.z)
+        origin = center - half
         pivot = SIMD3(c.x, top - 0.10, c.z)
         up = SIMD3(0, 1, 0)
         run { cb in encodeIntegrate(cb, pose: T0) }

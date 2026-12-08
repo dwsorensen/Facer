@@ -354,16 +354,52 @@ kernel void blur_axis(device const float* in [[buffer(0)]], device float* out [[
 kernel void blend_cut(device const float* F [[buffer(0)]], device const float* Fb [[buffer(1)]],
                       device const float* wgt [[buffer(2)]], device float* out [[buffer(3)]],
                       constant VolP& vp [[buffer(4)]], constant float4& up_cut [[buffer(5)]],
-                      uint3 g [[thread_position_in_grid]]) {
+                      constant float& keep [[buffer(6)]], uint3 g [[thread_position_in_grid]]) {
+    // keep = 1: blurred only where data is thin (mesh.py); keep = 0: blurred everywhere
     int nx = vp.dims.x, ny = vp.dims.y, nz = vp.dims.z;
     int z = g.x, y = g.y, x = g.z;
     if (x >= nx || y >= ny || z >= nz) return;
     uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
-    float conf = clamp(wgt[i] / 4.0f, 0.0f, 1.0f);
+    float conf = clamp(wgt[i] / 4.0f, 0.0f, 1.0f) * keep;
     float f = conf * F[i] + (1.0f - conf) * Fb[i];
     float3 ctr = vp.origin_voxel.xyz + (float3(x, y, z) + 0.5f) * vp.origin_voxel.w;
     float h = dot(ctr, up_cut.xyz);
     out[i] = max(f, (up_cut.w - h) / vp.trunc_maxw_wobs_wfree.x);
+}
+
+// ---------------------------------------------------------------- app extras
+
+kernel void clear_volume(device float* tsdf [[buffer(0)]], device float* wgt [[buffer(1)]],
+                         constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    tsdf[i] = 1.0f;
+    wgt[i] = 0.0f;
+}
+
+// Live preview: clay shading with a headlight, plus a soft blue tint where the surface has been
+// seen only a few times (so the operator can see what still needs covering). Output sRGB RGBA.
+kernel void shade(device const float4* V [[buffer(0)]], device const float4* N [[buffer(1)]],
+                  device const float* wgt [[buffer(2)]], device uint* out [[buffer(3)]],
+                  constant Intr& k [[buffer(4)]], constant VolP& vp [[buffer(5)]],
+                  constant float4& cam [[buffer(6)]], uint2 g [[thread_position_in_grid]]) {
+    int u = g.x, v = g.y;
+    if (u >= k.w || v >= k.h) return;
+    uint i = v * k.w + u;
+    float4 p = V[i];
+    if (p.w == 0.0f) { out[i] = 0xFF000000u; return; }
+    float3 n = N[i].xyz;
+    float3 d = normalize(p.xyz - cam.xyz);
+    float lam = max(0.0f, -dot(n, d));
+    float3 gp = (p.xyz - vp.origin_voxel.xyz) / vp.origin_voxel.w - 0.5f;
+    float w = trilinear(wgt, gp, vp.dims.xyz);
+    float seen = clamp((w - 1.0f) / 10.0f, 0.0f, 1.0f);
+    float3 clay = float3(0.80f, 0.78f, 0.75f);
+    float3 fresh = float3(0.25f, 0.55f, 1.00f);
+    float3 base = mix(fresh, clay, seen);
+    float3 c = base * (0.10f + 0.90f * lam) + 0.18f * pow(lam, 30.0f);
+    c = pow(clamp(c, 0.0f, 1.0f), float3(1.0f / 2.2f));
+    uint r = uint(c.x * 255.0f + 0.5f), gg = uint(c.y * 255.0f + 0.5f), b = uint(c.z * 255.0f + 0.5f);
+    out[i] = r | (gg << 8) | (b << 16) | 0xFF000000u;
 }
 """#
 }

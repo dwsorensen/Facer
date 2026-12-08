@@ -1,11 +1,26 @@
 // facerfuse: run the app's Metal fusion on the Mac, for checking it against python/scripts/reconstruct.py.
 //
-//   facerfuse SESSION_DIR OUT_DIR [--max-frames N]
+//   facerfuse SESSION_DIR OUT_DIR [--max-frames N] [--python] [--cut CM] [--preset NAME] [--preview] [--views]
 //
-// Writes poses.json (same keys as reconstruct.py), head.ply (world metres + confidence) and head.stl.
+// --python uses reconstruct.py's volume and mesh settings (for comparing numbers with Python);
+// without it, the app's (taller volume, 28 cm neck cut). --preview also writes the live-view
+// shading of the last frame as preview.png; --views renders the viewer's lighting from six sides
+// (views.png) and a thumbnail (thumb.png), to check every side of the model reads.
+//
+// Writes poses.json (same keys as reconstruct.py), head.ply (world metres + confidence), head.stl
+// and volume.bin (the app's stored volume), and checks the stored volume meshes like the live one.
 
+import CoreGraphics
 import Foundation
+import ImageIO
 import simd
+import UniformTypeIdentifiers
+
+func writePNG(_ img: CGImage, _ name: String) {
+    let dst = CGImageDestinationCreateWithURL(out.appendingPathComponent(name) as CFURL, UTType.png.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(dst, img, nil)
+    CGImageDestinationFinalize(dst)
+}
 
 func fail(_ s: String) -> Never { FileHandle.standardError.write((s + "\n").data(using: .utf8)!); exit(1) }
 
@@ -15,7 +30,26 @@ if let i = args.firstIndex(of: "--max-frames"), i + 1 < args.count {
     maxFrames = Int(args[i + 1]) ?? .max
     args.removeSubrange(i...(i + 1))
 }
-guard args.count == 2 else { fail("usage: facerfuse SESSION_DIR OUT_DIR [--max-frames N]") }
+func flag(_ f: String) -> Bool { if let i = args.firstIndex(of: f) { args.remove(at: i); return true }; return false }
+func option(_ f: String) -> String? {
+    guard let i = args.firstIndex(of: f), i + 1 < args.count else { return nil }
+    defer { args.removeSubrange(i...(i + 1)) }
+    return args[i + 1]
+}
+let python = flag("--python")
+let wantPreview = flag("--preview")
+let wantViews = flag("--views")
+var settings = python ? MeshSettings.python : MeshSettings()
+if let c = option("--cut").flatMap(Double.init) { settings.neckCutCM = c }
+if let v = option("--radius").flatMap(Double.init) { settings.radiusMM = v }
+if let v = option("--strength").flatMap(Double.init) { settings.strength = v }
+if let v = option("--polish").flatMap(Int.init) { settings.polish = v }
+if let v = option("--fill").flatMap(Int.init) { settings.fillSmooth = v }
+if let p = option("--preset") {
+    guard let pr = MeshSettings.Preset(rawValue: p) else { fail("presets: " + MeshSettings.Preset.allCases.map(\.rawValue).joined(separator: ", ")) }
+    settings = settings.with(pr)
+}
+guard args.count == 2 else { fail("usage: facerfuse SESSION_DIR OUT_DIR [--max-frames N] [--python] [--cut CM] [--preset NAME] [--preview] [--views]") }
 let root = URL(fileURLWithPath: (args[0] as NSString).expandingTildeInPath)
 let out = URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath)
 try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
@@ -25,8 +59,8 @@ do {
     let s = try FusionSession(root: root)
     let n = min(s.frames.count, maxFrames)
     print("\(s.frames.count) frames in \(root.path), fusing \(n)")
-    let eng = try FusionEngine(intrinsics: s.intrinsics, remap: s.remap)
-    print("GPU: \(eng.device.name), volume \(eng.dims.x)^3")
+    let eng = try FusionEngine(intrinsics: s.intrinsics, remap: s.remap, params: python ? .pythonReference : FusionParams())
+    print("GPU: \(eng.device.name), volume \(eng.dims.x) x \(eng.dims.y) x \(eng.dims.z)")
     var tRead = 0.0, tFuse = 0.0
     for i in 0..<n {
         let a = Date()
@@ -44,7 +78,7 @@ do {
         tFuse += Date().timeIntervalSince(b)
     }
     let c = Date()
-    guard let mesh = eng.extractMesh() else { fail("no surface") }
+    guard let mesh = eng.extractMesh(settings) else { fail("no surface") }
     let tMesh = Date().timeIntervalSince(c)
     let lost = eng.infos.filter { !$0.ok }.count
     let pv = mesh.printFrameVertices()
@@ -64,7 +98,47 @@ do {
     try JSONSerialization.data(withJSONObject: json).write(to: out.appendingPathComponent("poses.json"))
     try mesh.plyData().write(to: out.appendingPathComponent("head.ply"))
     try mesh.stlData().write(to: out.appendingPathComponent("head.stl"))
-    print("wrote \(out.path)/head.stl, head.ply, poses.json")
+
+    // stored volume: size, and how far its mesh is from the live one
+    let d0 = Date()
+    let vol = try StoredVolume.encode(eng)
+    try vol.write(to: out.appendingPathComponent("volume.bin"))
+    let back = try StoredVolume(data: vol, device: eng.device)
+    let tVol = Date().timeIntervalSince(d0)
+    let e0 = Date()
+    if let m2 = back.extractMesh(settings) {
+        print(String(format: "volume.bin %.1f MB (encode+decode %.2f s); its mesh: %d triangles (live %d), remesh %.2f s",
+                     Double(vol.count) / 1e6, tVol, m2.faces.count, mesh.faces.count, Date().timeIntervalSince(e0)))
+    }
+    if wantPreview {
+        let px = eng.renderPreview(pose: eng.currentPose)
+        let (w, h) = eng.previewSize
+        let img = px.withUnsafeBytes { b in
+            CGContext(data: UnsafeMutableRawPointer(mutating: b.baseAddress!), width: w, height: h, bitsPerComponent: 8,
+                      bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+        }
+        writePNG(img, "preview.png")
+    }
+    if wantViews {
+        // front, three-quarter, profile, back, other profile, top: one strip
+        let ms = ModelScene(mesh: mesh)
+        let views: [(Float, Float)] = [(0, 5), (45, 10), (90, 5), (180, 5), (-90, 5), (20, 70)]
+        let tw = 360, th = 440
+        let strip = CGContext(data: nil, width: tw * views.count, height: th, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        for (i, v) in views.enumerated() {
+            ms.setView(azimuth: v.0, elevation: v.1)
+            if let im = ms.snapshot(width: tw, height: th, device: eng.device) {
+                strip.draw(im, in: CGRect(x: i * tw, y: 0, width: tw, height: th))
+            }
+        }
+        writePNG(strip.makeImage()!, "views.png")
+        ms.coverage = true
+        ms.setView(azimuth: 0, elevation: 5)
+        if let im = ms.snapshot(width: tw, height: th, device: eng.device) { writePNG(im, "coverage.png") }
+    }
+    print("wrote \(out.path)/head.stl, head.ply, poses.json, volume.bin")
 } catch {
     fail("error: \(error)")
 }

@@ -24,6 +24,8 @@ struct FusionSession {
     let root: URL
     let intrinsics: FusionIntrinsics
     let depthScale: Double
+    /// The app's "exclude beyond" distance while recording (metres), if it saved one.
+    let maxDepth: Double?
     let frames: [Frame]
     let cameraFromDevice: simd_double3x3
     /// For each output pixel, the input pixel to take (nearest, never interpolated), -1 = none.
@@ -45,6 +47,7 @@ struct FusionSession {
               let w = num(k, "width"), let h = num(k, "height") else { throw LoadError.badJSON("intrinsics") }
         intrinsics = FusionIntrinsics(fx: fx, fy: fy, cx: cx, cy: cy, width: Int(w), height: Int(h))
         depthScale = num(meta["depth"] as? [String: Any], "scale_m") ?? 1e-4
+        maxDepth = (meta["max_depth_m"] as? NSNumber)?.doubleValue
 
         var C = matrix_identity_double3x3
         if let m = meta["camera_from_device"] as? [[NSNumber]], m.count == 3 {

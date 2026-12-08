@@ -20,13 +20,70 @@ struct FusedMesh {
     var isEmpty: Bool { faces.isEmpty }
 }
 
-extension FusionEngine {
-    func extractMesh(neckCutBelowTop: Double = 0.25, minWeight: Float = 0.5, smoothIters: Int = 10) -> FusedMesh? {
+/// How to turn a volume into a mesh: where the base is cut, and how much to smooth.
+struct MeshSettings: Codable, Equatable {
+    /// Flat base this far below the crown, cm (25 = mesh.py's default).
+    var neckCutCM = 28.0
+    /// Gaussian blur of the distance field, mm (sigma). mesh.py: 1.5 voxels = 2.25 mm.
+    var radiusMM = 2.25
+    /// 0: blur only where data is thin (mesh.py); 1: blur the observed surface as much as the fills.
+    /// Keep it moderate: at full strength with a wide radius, never-seen space (solid by the closing
+    /// rule), e.g. a pocket above the crown, bleeds into the surface as a bump. Polish is safer.
+    var strength = 0.0
+    /// Taubin smoothing passes over the whole surface (smooths without shrinking).
+    var polish = 0
+    /// Laplacian passes on filled-in (never seen) areas only.
+    var fillSmooth = 10
+
+    enum Preset: String, CaseIterable, Identifiable {
+        case crisp, natural, smooth, soft
+        var id: String { rawValue }
+        var name: String { rawValue.capitalized }
+    }
+
+    /// The smoothing part of a preset (the neck cut is kept).
+    func with(_ p: Preset) -> MeshSettings {
+        var s = self
+        switch p {
+        case .crisp: (s.radiusMM, s.strength, s.polish, s.fillSmooth) = (2.25, 0.0, 0, 10)
+        case .natural: (s.radiusMM, s.strength, s.polish, s.fillSmooth) = (2.25, 0.0, 6, 15)
+        case .smooth: (s.radiusMM, s.strength, s.polish, s.fillSmooth) = (3.0, 0.3, 15, 25)
+        case .soft: (s.radiusMM, s.strength, s.polish, s.fillSmooth) = (3.5, 0.5, 35, 40)
+        }
+        return s
+    }
+
+    /// The preset these smoothing values match, if any.
+    var preset: Preset? { Preset.allCases.first { with($0) == self } }
+
+    /// mesh.py's behaviour with reconstruct.py's default 25 cm cut.
+    static let python = MeshSettings(neckCutCM: 25, radiusMM: 2.25, strength: 0, polish: 0, fillSmooth: 10)
+}
+
+/// A fused signed-distance volume on the GPU: the live engine's, or one read back from disk.
+protocol FusedVolume: AnyObject {
+    var device: MTLDevice { get }
+    var tsdf: MTLBuffer { get }        // truncated signed distance / trunc, 1 = empty or unseen
+    var weight: MTLBuffer { get }      // observation weight, 0 = never seen
+    var dims: SIMD3<Int32> { get }     // index (i * ny + j) * nz + k
+    var origin: SIMD3<Double> { get }  // corner of voxel (0, 0, 0), world metres
+    var voxel: Double { get }
+    var trunc: Double { get }
+    var up: SIMD3<Double> { get }
+}
+
+extension FusionEngine: FusedVolume {
+    var voxel: Double { params.voxel }
+    var trunc: Double { params.trunc }
+}
+
+extension FusedVolume {
+    func extractMesh(_ settings: MeshSettings = MeshSettings(), minWeight: Float = 0.5) -> FusedMesh? {
         let nx = Int(dims.x), ny = Int(dims.y), nz = Int(dims.z)
         let nv = nx * ny * nz
         let T = tsdf.contents().bindMemory(to: Float.self, capacity: nv)
         let W = weight.contents().bindMemory(to: Float.self, capacity: nv)
-        let vs = params.voxel
+        let vs = voxel
         let upN = simd_normalize(up)
 
         // highest observed surface voxel along up -> cut height (99.9th percentile, as in Python)
@@ -44,15 +101,17 @@ extension FusionEngine {
             }
         }
         guard !heights.isEmpty else { return nil }
-        let cut = FusionMath.percentile(heights, 99.9) - neckCutBelowTop
+        let cut = FusionMath.percentile(heights, 99.9) - settings.neckCutCM / 100
 
-        guard let field = closedField(cut: cut, minWeight: minWeight) else { return nil }
+        guard let field = closedField(cut: cut, minWeight: minWeight, sigmaVox: settings.radiusMM / 1000 / vs,
+                                      keep: Float(1 - min(max(settings.strength, 0), 1))) else { return nil }
         let F = field.contents().bindMemory(to: Float.self, capacity: nv)
         var mesh = MarchingCubes.extract(F, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs)
         guard !mesh.faces.isEmpty else { return nil }
 
+        let org = origin
         func conf(_ p: SIMD3<Float>) -> Float {
-            let g = (SIMD3<Double>(p) - origin) / vs - 0.5
+            let g = (SIMD3<Double>(p) - org) / vs - 0.5
             let i = min(max(Int(g.x.rounded(.toNearestOrEven)), 0), nx - 1)
             let j = min(max(Int(g.y.rounded(.toNearestOrEven)), 0), ny - 1)
             let k = min(max(Int(g.z.rounded(.toNearestOrEven)), 0), nz - 1)
@@ -63,12 +122,15 @@ extension FusionEngine {
         let c = mesh.vertices.map(conf)
         let upF = SIMD3<Float>(upN)
         let pinned = mesh.vertices.map { abs(Double(simd_dot($0, upF)) - cut) < 1.5 * vs }
-        if smoothIters > 0 { MeshOps.smoothUnconfident(&mesh, confidence: c, pinned: pinned, iters: smoothIters) }
+        let adj = MeshOps.Adjacency(mesh)
+        if settings.fillSmooth > 0 { MeshOps.smoothUnconfident(&mesh, adj, confidence: c, pinned: pinned, iters: settings.fillSmooth) }
+        if settings.polish > 0 { MeshOps.taubin(&mesh, adj, pinned: pinned, iters: settings.polish) }
         return FusedMesh(vertices: mesh.vertices, faces: mesh.faces, confidence: c, cutHeight: cut, up: upN)
     }
 
-    /// mesh.closed_field on the GPU: unseen -> solid, Gaussian-blurred where data is thin, cut plane.
-    private func closedField(cut: Double, minWeight: Float) -> MTLBuffer? {
+    /// mesh.closed_field on the GPU: unseen -> solid, Gaussian-blurred (fully where data is thin,
+    /// by 1 - keep elsewhere), cut plane.
+    private func closedField(cut: Double, minWeight: Float, sigmaVox: Double, keep: Float) -> MTLBuffer? {
         let nx = Int(dims.x), ny = Int(dims.y), nz = Int(dims.z)
         let nv = nx * ny * nz
         guard let F = device.makeBuffer(length: nv * 4, options: .storageModeShared),
@@ -78,8 +140,9 @@ extension FusionEngine {
               let queue = device.makeCommandQueue(), let cb = queue.makeCommandBuffer() else { return nil }
         func pipe(_ n: String) -> MTLComputePipelineState { try! device.makeComputePipelineState(function: lib.makeFunction(name: n)!) }
 
-        // scipy.ndimage.gaussian_filter(sigma=1.5): radius int(4 * 1.5 + 0.5) = 6, normalised taps
-        let sigma = 1.5, radius = 6
+        // scipy.ndimage.gaussian_filter: radius int(4 sigma + 0.5), normalised taps
+        let sigma = max(sigmaVox, 0.3)
+        let radius = min(Int(4 * sigma + 0.5), 30)
         var taps = (-radius...radius).map { Float(exp(-0.5 * Double($0 * $0) / (sigma * sigma))) }
         let sum = taps.reduce(0, +)
         taps = taps.map { $0 / sum }
@@ -109,19 +172,86 @@ extension FusionEngine {
             e.endEncoding()
         }
 
-        var vp = volGPU
+        var vp = VolGPU(originVoxel: SIMD4(Float(origin.x), Float(origin.y), Float(origin.z), Float(voxel)),
+                        dims: SIMD4(dims.x, dims.y, dims.z, 0), params: SIMD4(Float(trunc), 64, 1, 0.5))
         let u = simd_normalize(up)
         var upCut = SIMD4<Float>(Float(u.x), Float(u.y), Float(u.z), Float(cut))
+        var kp = keep
         let e2 = cb.makeComputeCommandEncoder()!
         e2.setComputePipelineState(pipe("blend_cut"))
         e2.setBuffer(F, offset: 0, index: 0); e2.setBuffer(A, offset: 0, index: 1); e2.setBuffer(weight, offset: 0, index: 2)
         e2.setBuffer(B, offset: 0, index: 3)
         e2.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 4); e2.setBytes(&upCut, length: 16, index: 5)
+        e2.setBytes(&kp, length: 4, index: 6)
         e2.dispatchThreads(grid, threadsPerThreadgroup: tg)
         e2.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
         return B
+    }
+}
+
+/// A volume read back from disk (model/volume.bin): 8-bit distance and weight, LZ4-compressed (10x faster to save than LZFSE, 1.5x larger),
+/// about 1/8 of the float volume before compression.
+final class StoredVolume: FusedVolume {
+    let device: MTLDevice
+    let tsdf: MTLBuffer
+    let weight: MTLBuffer
+    let dims: SIMD3<Int32>
+    let origin: SIMD3<Double>
+    let voxel: Double
+    let trunc: Double
+    let up: SIMD3<Double>
+
+    struct Header: Codable {
+        var dims: [Int32]; var origin: [Double]; var voxel: Double; var trunc: Double; var up: [Double]
+    }
+
+    /// Bytes: "FCRV", UInt32 header length, header JSON, LZ4( Int8 tsdf * 127 | UInt8 weight * 4 ).
+    static func encode(_ v: FusedVolume) throws -> Data {
+        let n = Int(v.dims.x) * Int(v.dims.y) * Int(v.dims.z)
+        let T = v.tsdf.contents().bindMemory(to: Float.self, capacity: n)
+        let W = v.weight.contents().bindMemory(to: Float.self, capacity: n)
+        var raw = Data(count: 2 * n)
+        raw.withUnsafeMutableBytes { (b: UnsafeMutableRawBufferPointer) in
+            let t = b.bindMemory(to: Int8.self)
+            for i in 0..<n { t[i] = Int8(max(-127, min(127, (T[i] * 127).rounded()))) }
+            let w = UnsafeMutableRawBufferPointer(rebasing: b[n...]).bindMemory(to: UInt8.self)
+            for i in 0..<n { w[i] = UInt8(max(0, min(255, (W[i] * 4).rounded()))) }
+        }
+        let packed = try (raw as NSData).compressed(using: .lz4) as Data
+        let h = Header(dims: [v.dims.x, v.dims.y, v.dims.z], origin: [v.origin.x, v.origin.y, v.origin.z],
+                       voxel: v.voxel, trunc: v.trunc, up: [v.up.x, v.up.y, v.up.z])
+        let hj = try JSONEncoder().encode(h)
+        var out = Data("FCRV".utf8)
+        withUnsafeBytes(of: UInt32(hj.count).littleEndian) { out.append(contentsOf: $0) }
+        out.append(hj)
+        out.append(packed)
+        return out
+    }
+
+    init(data: Data, device: MTLDevice? = nil) throws {
+        guard data.count > 8, data.prefix(4) == Data("FCRV".utf8) else { throw FusionError.message("not a Facer volume") }
+        let hl = Int(data.subdata(in: 4..<8).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.littleEndian)
+        let h = try JSONDecoder().decode(Header.self, from: data.subdata(in: 8..<(8 + hl)))
+        let raw = try (data.subdata(in: (8 + hl)..<data.count) as NSData).decompressed(using: .lz4) as Data
+        let n = Int(h.dims[0]) * Int(h.dims[1]) * Int(h.dims[2])
+        guard raw.count == 2 * n, let dev = device ?? MTLCreateSystemDefaultDevice(),
+              let tb = dev.makeBuffer(length: n * 4, options: .storageModeShared),
+              let wb = dev.makeBuffer(length: n * 4, options: .storageModeShared) else { throw FusionError.message("bad volume") }
+        let T = tb.contents().bindMemory(to: Float.self, capacity: n)
+        let W = wb.contents().bindMemory(to: Float.self, capacity: n)
+        raw.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+            let t = b.bindMemory(to: Int8.self)
+            for i in 0..<n { T[i] = Float(t[i]) / 127 }
+            let w = UnsafeRawBufferPointer(rebasing: b[n...]).bindMemory(to: UInt8.self)
+            for i in 0..<n { W[i] = Float(w[i]) / 4 }
+        }
+        self.device = dev; tsdf = tb; weight = wb
+        dims = SIMD3(h.dims[0], h.dims[1], h.dims[2])
+        origin = SIMD3(h.origin[0], h.origin[1], h.origin[2])
+        voxel = h.voxel; trunc = h.trunc
+        up = SIMD3(h.up[0], h.up[1], h.up[2])
     }
 }
 
@@ -325,37 +455,61 @@ enum MeshOps {
         return (verts, faces)
     }
 
-    /// Laplacian smoothing that moves low-confidence (hole-filled) vertices only.
-    static func smoothUnconfident(_ m: inout Mesh, confidence: [Float], pinned: [Bool], iters: Int) {
-        let n = m.vertices.count
-        var pairs: [(Int32, Int32)] = []
-        pairs.reserveCapacity(m.faces.count * 6)
-        for f in m.faces {
-            let a = Int32(f.x), b = Int32(f.y), c = Int32(f.z)
-            pairs += [(a, b), (b, a), (b, c), (c, b), (c, a), (a, c)]
+    /// Vertex neighbours in compressed rows: nbr[start[i] ..< start[i + 1]].
+    struct Adjacency {
+        var start: [Int]
+        var nbr: [Int32]
+
+        init(_ m: Mesh) {
+            let n = m.vertices.count
+            var pairs: [(Int32, Int32)] = []
+            pairs.reserveCapacity(m.faces.count * 6)
+            for f in m.faces {
+                let a = Int32(f.x), b = Int32(f.y), c = Int32(f.z)
+                pairs += [(a, b), (b, a), (b, c), (c, b), (c, a), (a, c)]
+            }
+            pairs.sort { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }
+            start = [Int](repeating: 0, count: n + 1)
+            nbr = []
+            nbr.reserveCapacity(pairs.count / 2)
+            var last: (Int32, Int32) = (-1, -1)
+            for p in pairs where !(p.0 == last.0 && p.1 == last.1) {
+                nbr.append(p.1)
+                start[Int(p.0) + 1] += 1
+                last = p
+            }
+            for i in 0..<n { start[i + 1] += start[i] }
         }
-        pairs.sort { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }
-        var start = [Int](repeating: 0, count: n + 1)
-        var nbr: [Int32] = []
-        nbr.reserveCapacity(pairs.count / 2)
-        var last: (Int32, Int32) = (-1, -1)
-        for p in pairs where !(p.0 == last.0 && p.1 == last.1) {
-            nbr.append(p.1)
-            start[Int(p.0) + 1] += 1
-            last = p
-        }
-        for i in 0..<n { start[i + 1] += start[i] }
-        let alpha = (0..<n).map { pinned[$0] ? Float(0) : (1 - confidence[$0]) * 0.6 }
-        var v = m.vertices
-        for _ in 0..<iters {
-            var nv = v
-            for i in 0..<n where alpha[i] > 0 && start[i + 1] > start[i] {
+
+        /// One umbrella step: v + factor[i] * (mean of neighbours - v).
+        func step(_ v: [SIMD3<Float>], factor: (Int) -> Float) -> [SIMD3<Float>] {
+            var out = v
+            for i in 0..<v.count where start[i + 1] > start[i] {
+                let f = factor(i)
+                guard f != 0 else { continue }
                 var s = SIMD3<Float>(0, 0, 0)
                 for q in start[i]..<start[i + 1] { s += v[Int(nbr[q])] }
-                let mean = s / Float(start[i + 1] - start[i])
-                nv[i] = v[i] + alpha[i] * (mean - v[i])
+                out[i] = v[i] + f * (s / Float(start[i + 1] - start[i]) - v[i])
             }
-            v = nv
+            return out
+        }
+    }
+
+    /// Laplacian smoothing that moves low-confidence (hole-filled) vertices only.
+    static func smoothUnconfident(_ m: inout Mesh, _ adj: Adjacency, confidence: [Float], pinned: [Bool], iters: Int) {
+        let alpha = (0..<m.vertices.count).map { pinned[$0] ? Float(0) : (1 - confidence[$0]) * 0.6 }
+        var v = m.vertices
+        for _ in 0..<iters { v = adj.step(v) { alpha[$0] } }
+        m.vertices = v
+    }
+
+    /// Taubin lambda|mu smoothing (Taubin 1995): a shrinking step then an inflating one, so noise
+    /// goes but the size and overall shape stay.
+    static func taubin(_ m: inout Mesh, _ adj: Adjacency, pinned: [Bool], iters: Int, lambda: Float = 0.5, mu: Float = -0.53) {
+        var v = m.vertices
+        for _ in 0..<iters {
+            v = adj.step(v) { pinned[$0] ? 0 : lambda }
+            v = adj.step(v) { pinned[$0] ? 0 : mu }
         }
         m.vertices = v
     }
