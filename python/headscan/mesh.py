@@ -11,6 +11,7 @@ Hole-filled regions are smoothed separately so they don't show voxel steps.
 from __future__ import annotations
 
 import numpy as np
+from numba import njit, prange
 from scipy.ndimage import gaussian_filter
 
 from .tsdf import TSDFVolume
@@ -21,7 +22,7 @@ from .tsdf import TSDFVolume
 CLOSING = {"mode": "prior", "reach": 0.006, "scale_trunc": 1.0}
 
 
-def closed_field(vol: TSDFVolume, up, cut_height, min_weight=0.5, fill_blur_vox=1.5):
+def closed_field(vol: TSDFVolume, up, cut_height, min_weight=0.5, fill_blur_vox=1.5, thin_mm=0.0):
     """Signed field (negative inside). Unobserved space: the person-shaped prior relaxed from
     the observed data (prior.py), or if no template fits, solid only where the observed
     surface encloses it (closing.py). Everything below the cut is empty."""
@@ -46,11 +47,92 @@ def closed_field(vol: TSDFVolume, up, cut_height, min_weight=0.5, fill_blur_vox=
     ax = [(vol.origin[a] + (np.arange(vol.dims[a], dtype=np.float32) + 0.5) * vol.voxel) * up[a] for a in range(3)]
     h = ax[0][:, None, None] + ax[1][None, :, None] + ax[2][None, None, :]
     F = np.maximum(F, (cut_height - h) / vol.trunc)
+    if thin_mm > 0:
+        F = clean_thin(F, thin_mm / 1000 / vol.voxel)
     return np.pad(F, 1, constant_values=1.0), seen
 
 
-def extract(vol: TSDFVolume, up, neck_cut_below_top=0.25, min_weight=0.5, smooth_iters=10, keep_largest=True):
-    """Returns a trimesh.Trimesh in world metres with a per-vertex 'confidence' attribute (0..1)."""
+def ball(r):
+    """Integer offsets within r voxels, without the centre (MeshOps.ball)."""
+    n = int(r)
+    return np.array([(i, j, k) for i in range(-n, n + 1) for j in range(-n, n + 1) for k in range(-n, n + 1)
+                     if (i, j, k) != (0, 0, 0) and i * i + j * j + k * k <= r * r + 1e-9], np.int64).reshape(-1, 3)
+
+
+@njit(parallel=True, cache=True)
+def morph(F, offs, take_max, out):
+    """Flat grey-level erosion (take_max: the solid F < 0 shrinks) or dilation over the offsets.
+    Flat morphology commutes with thresholding, so on the zero level set this is exactly the
+    binary operation, and smooth parts of the surface keep their sub-voxel position."""
+    nx, ny, nz = F.shape
+    for i in prange(nx):
+        for j in range(ny):
+            for k in range(nz):
+                v = F[i, j, k]
+                for b in range(offs.shape[0]):
+                    a, c, d = i + offs[b, 0], j + offs[b, 1], k + offs[b, 2]
+                    if a < 0 or c < 0 or d < 0 or a >= nx or c >= ny or d >= nz:
+                        continue
+                    u = F[a, c, d]
+                    if take_max:
+                        if u > v:
+                            v = u
+                    elif u < v:
+                        v = u
+                out[i, j, k] = v
+
+
+# closing radius / opening radius in clean_thin. Off: closing at 0.5 also filled real concave
+# detail (the notch between brow and nose on the synthetic head: truth-to-mesh RMS on the face
+# 0.25 -> 0.57 mm), for a barely visible gain on the real scans' hair.
+CLOSE_FRACTION = 0.0
+
+
+def clean_thin(F, r_vox):
+    """Opening at r: removes solid thinner than 2r (hood flaps, fins at depth edges, stray
+    strands). Synthetic head, 0.75 mm, true poses: face RMS 0.084 -> 0.104 mm at r = 2.25 mm.
+    (Optionally first a closing at CLOSE_FRACTION * r, which fills cracks.)"""
+    F = F.astype(np.float32)
+    A = np.empty_like(F)
+    B = F.copy()
+    for r, modes in ((r_vox * CLOSE_FRACTION, (False, True)), (r_vox, (True, False))):
+        if r < 0.5:
+            continue
+        o = ball(r)
+        morph(B, o, modes[0], A)
+        morph(A, o, modes[1], B)
+    # min/max pick values from discrete offsets, which ripples the field by a fraction of a voxel
+    # everywhere (terraces once sculpted): keep the morphed field only near voxels that changed side
+    out = np.empty_like(F)
+    morph_select(F, B, 2, out)
+    return out
+
+
+@njit(parallel=True, cache=True)
+def morph_select(F, Fm, r, out):
+    """Fm within r voxels of a voxel whose sign differs between F and Fm, else F."""
+    nx, ny, nz = F.shape
+    for i in prange(nx):
+        for j in range(ny):
+            for k in range(nz):
+                near = False
+                for a in range(max(i - r, 0), min(i + r, nx - 1) + 1):
+                    for b in range(max(j - r, 0), min(j + r, ny - 1) + 1):
+                        for c in range(max(k - r, 0), min(k + r, nz - 1) + 1):
+                            if (F[a, b, c] < 0) != (Fm[a, b, c] < 0):
+                                near = True
+                                break
+                        if near:
+                            break
+                    if near:
+                        break
+                out[i, j, k] = Fm[i, j, k] if near else F[i, j, k]
+
+
+def extract(vol: TSDFVolume, up, neck_cut_below_top=0.25, min_weight=0.5, smooth_iters=10, keep_largest=True,
+            thin_mm=0.0, sculpt_iters=0):
+    """Returns a trimesh.Trimesh in world metres with a per-vertex 'confidence' attribute (0..1).
+    thin_mm: clean_thin radius; sculpt_iters: sculpt() iterations (the app's defaults: 2.25, 20)."""
     import trimesh
     from skimage.measure import marching_cubes
 
@@ -60,7 +142,7 @@ def extract(vol: TSDFVolume, up, neck_cut_below_top=0.25, min_weight=0.5, smooth
     pts = vol.world_points(np.nonzero(surf))
     top = np.percentile(pts @ up, 99.9)
     cut = top - neck_cut_below_top
-    F, seen = closed_field(vol, up, cut, min_weight)
+    F, seen = closed_field(vol, up, cut, min_weight, thin_mm=thin_mm)
     v, f, _, _ = marching_cubes(F, 0.0, spacing=(vol.voxel,) * 3, gradient_direction="ascent")
     v = v - vol.voxel + vol.origin + 0.5 * vol.voxel
     m = trimesh.Trimesh(v, f, process=True)
@@ -79,10 +161,116 @@ def extract(vol: TSDFVolume, up, neck_cut_below_top=0.25, min_weight=0.5, smooth
     on_cut = np.abs(m.vertices @ up - cut) < 1.5 * vol.voxel
     if smooth_iters:
         _smooth_unconfident(m, conf, on_cut, smooth_iters)
+    if sculpt_iters:
+        m.vertices = sculpt(np.asarray(m.vertices), np.asarray(m.faces), on_cut, sculpt_iters)
+        # bilateral filtering drifts toward piecewise-flat facets; round their edges off
+        m.vertices = taubin(m, on_cut, SCULPT_POLISH)
     m.vertex_attributes["confidence"] = conf
     m.metadata["cut_height"] = float(cut)
     m.metadata["up"] = up.tolist()
     return m
+
+
+@njit(cache=True)
+def _vertex_faces(F, nv):
+    ptr = np.zeros(nv + 1, np.int64)
+    for f in range(F.shape[0]):
+        for k in range(3):
+            ptr[F[f, k] + 1] += 1
+    for i in range(nv):
+        ptr[i + 1] += ptr[i]
+    idx = np.empty(ptr[nv], np.int64)
+    fill = ptr[:-1].copy()
+    for f in range(F.shape[0]):
+        for k in range(3):
+            v = F[f, k]
+            idx[fill[v]] = f
+            fill[v] += 1
+    return ptr, idx
+
+
+@njit(parallel=True, cache=True)
+def _face_geometry(V, F, N, C, A):
+    for f in prange(F.shape[0]):
+        a, b, c = V[F[f, 0]], V[F[f, 1]], V[F[f, 2]]
+        n = np.cross(b - a, c - a)
+        ln = np.sqrt((n ** 2).sum())
+        A[f] = 0.5 * ln
+        N[f] = n / ln if ln > 0 else n * 0.0
+        C[f] = (a + b + c) / 3
+
+
+@njit(parallel=True, cache=True)
+def _filter_normals(F, N, C, A, ptr, idx, s2, r2, out):
+    for f in prange(F.shape[0]):
+        acc = np.zeros(3)
+        for k in range(3):
+            v = F[f, k]
+            for q in range(ptr[v], ptr[v + 1]):
+                g = idx[q]
+                d2 = ((C[f] - C[g]) ** 2).sum()
+                e2 = ((N[f] - N[g]) ** 2).sum()
+                acc += A[g] * np.exp(-d2 / s2 - e2 / r2) * N[g]
+        ln = np.sqrt((acc ** 2).sum())
+        out[f] = acc / ln if ln > 0 else N[f]
+
+
+@njit(parallel=True, cache=True)
+def _fit_vertices(V, N, C, A, ptr, idx, pinned, out):
+    for v in prange(V.shape[0]):
+        if pinned[v]:
+            out[v] = V[v]
+            continue
+        acc = np.zeros(3)
+        ws = 0.0
+        for q in range(ptr[v], ptr[v + 1]):
+            g = idx[q]
+            acc += A[g] * N[g] * (N[g] * (C[g] - V[v])).sum()
+            ws += A[g]
+        out[v] = V[v] + acc / ws if ws > 0 else V[v]
+
+
+def sculpt(V, F, pinned, iters=20, sigma_s=0.0015, sigma_r=0.3):
+    """Feature-preserving denoising (MeshOps.sculpt): bilateral filtering of face normals
+    (Zheng et al. 2011; neighbours = faces sharing a vertex, weights area x Gaussian in distance
+    x Gaussian in normal difference), then vertices moved to fit the filtered normals (Sun et
+    al. 2007, area-weighted). Returns new vertices."""
+    V = np.asarray(V, np.float64).copy()
+    F = np.asarray(F, np.int64)
+    ptr, idx = _vertex_faces(F, len(V))
+    N = np.empty((len(F), 3)); C = np.empty((len(F), 3)); A = np.empty(len(F))
+    _face_geometry(V, F, N, C, A)
+    M, out = N.copy(), np.empty_like(N)
+    for _ in range(iters):
+        _filter_normals(F, M, C, A, ptr, idx, 2 * sigma_s ** 2, 2 * sigma_r ** 2, out)
+        M, out = out, M
+    W = np.empty_like(V)
+    pinned = np.asarray(pinned, bool)
+    for _ in range(10 + iters // 4):
+        _face_geometry(V, F, N, C, A)
+        _fit_vertices(V, M, C, A, ptr, idx, pinned, W)
+        V, W = W, V
+    return V
+
+
+SCULPT_POLISH = 5   # Taubin passes after sculpt (MeshOps.sculptPolish)
+
+
+def taubin(m, pinned, iters, lam=0.5, mu=-0.53):
+    """Umbrella (equal-weight) Taubin smoothing, pinned vertices fixed (MeshOps.taubin)."""
+    import scipy.sparse as sp
+
+    e = m.edges_unique
+    n = len(m.vertices)
+    A = sp.coo_matrix((np.ones(2 * len(e)), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), shape=(n, n)).tocsr()
+    deg = np.asarray(A.sum(1)).ravel()
+    free = (~np.asarray(pinned, bool)) & (deg > 0)
+    v = np.asarray(m.vertices, np.float64).copy()
+    for _ in range(iters):
+        for f in (lam, mu):
+            mean = A @ v / np.maximum(deg, 1)[:, None]
+            v[free] += f * (mean[free] - v[free])
+    return v
 
 
 def vertex_confidence(vol, pts, min_weight):

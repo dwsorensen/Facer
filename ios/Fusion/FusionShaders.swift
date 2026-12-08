@@ -638,6 +638,46 @@ kernel void blend_cut(device const float* F [[buffer(0)]], device const float* F
     out[i] = max(f, (up_cut.w - h) / vp.trunc_maxw_wobs_wfree.x);
 }
 
+// Grey-level erosion/dilation with a flat ball (offsets in `ball`): mode 0 = max (erodes the
+// solid F < 0), 1 = min (dilates it). max then min = opening: removes solid thinner than the
+// ball's diameter (flaps, fins) and, because flat morphology commutes with thresholding, leaves
+// every other part of the surface where it was. mesh.morph is the reference.
+kernel void morph(device const float* in [[buffer(0)]], device float* out [[buffer(1)]],
+                  constant int4& dims_mode [[buffer(2)]], constant int4* ball [[buffer(3)]],
+                  constant int& nball [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
+    int nx = dims_mode.x, ny = dims_mode.y, nz = dims_mode.z;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    bool mx = dims_mode.w == 0;
+    float v = in[(uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z)];
+    for (int b = 0; b < nball; b++) {
+        int3 q = int3(x, y, z) + ball[b].xyz;
+        if (q.x < 0 || q.y < 0 || q.z < 0 || q.x >= nx || q.y >= ny || q.z >= nz) continue;
+        float u = in[(uint(q.x) * uint(ny) + uint(q.y)) * uint(nz) + uint(q.z)];
+        v = mx ? max(v, u) : min(v, u);
+    }
+    out[(uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z)] = v;
+}
+
+// mesh.clean_thin's last step: the morphed field only within `r` voxels of a voxel whose side of
+// the surface changed (a flap removed, a crack filled); elsewhere the original, untouched.
+kernel void morph_select(device const float* F [[buffer(0)]], device const float* Fm [[buffer(1)]],
+                         device float* out [[buffer(2)]], constant int4& dims_r [[buffer(3)]],
+                         uint3 g [[thread_position_in_grid]]) {
+    int nx = dims_r.x, ny = dims_r.y, nz = dims_r.z, r = dims_r.w;
+    int z = g.x, y = g.y, x = g.z;
+    if (x >= nx || y >= ny || z >= nz) return;
+    uint i = (uint(x) * uint(ny) + uint(y)) * uint(nz) + uint(z);
+    bool near = false;
+    for (int a = max(x - r, 0); a <= min(x + r, nx - 1) && !near; a++)
+        for (int b = max(y - r, 0); b <= min(y + r, ny - 1) && !near; b++)
+            for (int c = max(z - r, 0); c <= min(z + r, nz - 1); c++) {
+                uint j = (uint(a) * uint(ny) + uint(b)) * uint(nz) + uint(c);
+                if ((F[j] < 0.0f) != (Fm[j] < 0.0f)) { near = true; break; }
+            }
+    out[i] = near ? Fm[i] : F[i];
+}
+
 // ---------------------------------------------------------------- app extras
 
 kernel void clear_volume(device float* tsdf [[buffer(0)]], device float* wgt [[buffer(1)]],

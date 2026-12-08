@@ -84,6 +84,7 @@ def main():
     ap.add_argument("--voxels", type=float, nargs="+", default=[1.5, 1.0, 0.75])
     ap.add_argument("--modes", nargs="+", default=["nearest", "new"])
     ap.add_argument("--frame-step", type=int, default=1)
+    ap.add_argument("--finish", nargs="+", default=["raw"], help="raw, sculpt, thin, both")
     ap.add_argument("--out", default="out/fusion_bench")
     a = ap.parse_args()
     sess = Session.load(a.session)
@@ -96,12 +97,15 @@ def main():
             t0 = time.time()
             vol = fuse(sess, vx / 1000, m, a.frame_step)
             tf = time.time() - t0
-            mesh = extract(vol, np.array([0, 1.0, 0]), neck_cut_below_top=0.25)
-            key = f"{m}@{vx}mm"
-            results[key] = dict(evaluate(mesh, gt), fuse_s=round(tf, 1), triangles=int(len(mesh.faces)))
-            mesh.export(os.path.join(a.out, f"{m}_{vx}mm.ply"))
-            print(key, results[key], flush=True)
-            json.dump(results, open(path, "w"), indent=1)
+            for fin in a.finish:
+                kw = dict(raw={}, sculpt=dict(sculpt_iters=20), thin=dict(thin_mm=2.25),
+                          both=dict(sculpt_iters=20, thin_mm=2.25))[fin]
+                mesh = extract(vol, np.array([0, 1.0, 0]), neck_cut_below_top=0.25, **kw)
+                key = f"{m}@{vx}mm" + ("" if fin == "raw" else f"+{fin}")
+                results[key] = dict(evaluate(mesh, gt), fuse_s=round(tf, 1), triangles=int(len(mesh.faces)))
+                mesh.export(os.path.join(a.out, f"{m}_{vx}mm_{fin}.ply"))
+                print(key, results[key], flush=True)
+                json.dump(results, open(path, "w"), indent=1)
 
 
 if __name__ == "__main__":

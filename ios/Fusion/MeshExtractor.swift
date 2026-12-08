@@ -41,7 +41,32 @@ struct MeshSettings: Codable, Equatable {
     /// Taubin smoothing passes over the whole surface (smooths without shrinking).
     var polish = 0
     /// Laplacian passes on filled-in (never seen) areas only.
-    var fillSmooth = 10
+    var fillSmooth = 25
+    /// Feature-preserving denoising (MeshOps.sculpt, mesh.sculpt): bilateral normal-filter
+    /// iterations. Removes the sensor's speckle while keeping creases (lip line, eyelids,
+    /// nostrils): the "statue" look. 0 = off.
+    var sculpt = 20
+    /// Remove solid thinner than twice this, mm (morphological opening of the field): flaps of
+    /// hood or collar, fins at depth edges, stray strands. 0 = off.
+    var thinMM = 2.25
+
+    init(neckCutCM: Double = 28.0, radiusMM: Double = 2.25, strength: Double = 0.0, polish: Int = 0,
+         fillSmooth: Int = 25, sculpt: Int = 20, thinMM: Double = 2.25) {
+        (self.neckCutCM, self.radiusMM, self.strength, self.polish, self.fillSmooth, self.sculpt, self.thinMM) =
+            (neckCutCM, radiusMM, strength, polish, fillSmooth, sculpt, thinMM)
+    }
+
+    // settings saved before `sculpt` existed decode with sculpt off (as they were built)
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        neckCutCM = try c.decode(Double.self, forKey: .neckCutCM)
+        radiusMM = try c.decode(Double.self, forKey: .radiusMM)
+        strength = try c.decode(Double.self, forKey: .strength)
+        polish = try c.decode(Int.self, forKey: .polish)
+        fillSmooth = try c.decode(Int.self, forKey: .fillSmooth)
+        sculpt = try c.decodeIfPresent(Int.self, forKey: .sculpt) ?? 0
+        thinMM = try c.decodeIfPresent(Double.self, forKey: .thinMM) ?? 0
+    }
 
     enum Preset: String, CaseIterable, Identifiable {
         case crisp, natural, smooth, soft
@@ -53,10 +78,10 @@ struct MeshSettings: Codable, Equatable {
     func with(_ p: Preset) -> MeshSettings {
         var s = self
         switch p {
-        case .crisp: (s.radiusMM, s.strength, s.polish, s.fillSmooth) = (2.25, 0.0, 0, 10)
-        case .natural: (s.radiusMM, s.strength, s.polish, s.fillSmooth) = (2.25, 0.0, 6, 15)
-        case .smooth: (s.radiusMM, s.strength, s.polish, s.fillSmooth) = (3.0, 0.3, 15, 25)
-        case .soft: (s.radiusMM, s.strength, s.polish, s.fillSmooth) = (3.5, 0.5, 35, 40)
+        case .crisp: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt) = (2.25, 0.0, 0, 10, 0)
+        case .natural: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt) = (2.25, 0.0, 0, 15, 8)
+        case .smooth: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt) = (2.25, 0.0, 0, 25, 20)
+        case .soft: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt) = (3.0, 0.3, 10, 40, 30)
         }
         return s
     }
@@ -65,7 +90,7 @@ struct MeshSettings: Codable, Equatable {
     var preset: Preset? { Preset.allCases.first { with($0) == self } }
 
     /// mesh.py's behaviour with reconstruct.py's default 25 cm cut.
-    static let python = MeshSettings(neckCutCM: 25, radiusMM: 2.25, strength: 0, polish: 0, fillSmooth: 10)
+    static let python = MeshSettings(neckCutCM: 25, radiusMM: 2.25, strength: 0, polish: 0, fillSmooth: 10, sculpt: 0, thinMM: 0)
 }
 
 /// A fused signed-distance volume on the GPU: the live engine's, or one read back from disk.
@@ -131,7 +156,8 @@ extension FusedVolume {
         let prior = ShapePrior.radialMap(T: T, W: W, dims: dims, origin: origin, voxel: vs, up: up, top: top, cutHeight: cut,
                                          minWeight: minWeight, freeWeight: Closing.freeWeight)
         guard let field = closedField(cut: cut, minWeight: minWeight, prior: prior, sigmaVox: settings.radiusMM / 1000 / vs,
-                                      keep: Float(1 - min(max(settings.strength, 0), 1))) else { return nil }
+                                      keep: Float(1 - min(max(settings.strength, 0), 1)),
+                                      openVox: settings.thinMM / 1000 / vs) else { return nil }
         lap("prior + closed field")
         let F = field.contents().bindMemory(to: Float.self, capacity: nv)
         var mesh = MarchingCubes.extract(F, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs)
@@ -156,17 +182,27 @@ extension FusedVolume {
         let extracted = mesh.vertices
         if settings.fillSmooth > 0 { MeshOps.smoothUnconfident(&mesh, adj, confidence: c, pinned: pinned, iters: settings.fillSmooth) }
         if settings.polish > 0 { MeshOps.taubin(&mesh, adj, pinned: pinned, iters: settings.polish) }
+        if settings.sculpt > 0 {
+            MeshOps.sculpt(&mesh, pinned: pinned, iters: settings.sculpt)
+            // bilateral filtering drifts toward piecewise-flat facets (terraces on gently curved
+            // skin); a few low-pass passes round their edges off without bringing noise back
+            MeshOps.taubin(&mesh, adj, pinned: pinned, iters: MeshOps.sculptPolish)
+        }
         lap("adjacency + smoothing")
         var out = FusedMesh(vertices: mesh.vertices, faces: mesh.faces, confidence: c, cutHeight: cut, up: upN)
-        out.normals = MeshOps.fieldNormals(F, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs,
-                                           vertices: mesh.vertices, extracted: extracted, faceNormals: out.vertexNormals())
+        // shading: the field's gradient hides marching-cubes facets, but it is as noisy as the
+        // field; once sculpted, the mesh's own normals are smooth and match what gets printed
+        out.normals = settings.sculpt > 0 ? out.vertexNormals()
+            : MeshOps.fieldNormals(F, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs,
+                                   vertices: mesh.vertices, extracted: extracted, faceNormals: out.vertexNormals())
         lap("normals")
         return out
     }
 
     /// mesh.closed_field on the GPU: unobserved -> solid where enclosed (Closing), Gaussian-blurred (fully where data is thin,
     /// by 1 - keep elsewhere), cut plane.
-    private func closedField(cut: Double, minWeight: Float, prior: RadialMap?, sigmaVox: Double, keep: Float) -> MTLBuffer? {
+    private func closedField(cut: Double, minWeight: Float, prior: RadialMap?, sigmaVox: Double, keep: Float,
+                             openVox: Double = 0) -> MTLBuffer? {
         let nx = Int(dims.x), ny = Int(dims.y), nz = Int(dims.z)
         let nv = nx * ny * nz
         guard let F = device.makeBuffer(length: nv * 4, options: .storageModeShared),
@@ -320,9 +356,38 @@ extension FusedVolume {
         e2.setBuffer(tsdf, offset: 0, index: 7); e2.setBytes(&mwfw, length: 8, index: 8)
         e2.dispatchThreads(grid, threadsPerThreadgroup: tg)
         e2.endEncoding()
+        // mesh.clean_thin: opening at openVox (max then min: removes flaps; a closing first,
+        // min then max, is off: it filled real concave detail), B -> A -> F per operation, then
+        // the result is used only near voxels that changed side (morph_select)
+        var morphed = false
+        for (r, modes) in [(openVox * MeshOps.closeFraction, [1, 0]), (openVox, [0, 1])] where r >= 0.5 {
+            var ball = MeshOps.ball(radius: r)
+            var nb = Int32(ball.count)
+            let m = pipe("morph")
+            for (mode, (src, dst)) in zip(modes, [(morphed ? F : B, A), (A, F)]) {
+                var dm = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), Int32(mode))
+                let e = cb.makeComputeCommandEncoder()!
+                e.setComputePipelineState(m)
+                e.setBuffer(src, offset: 0, index: 0); e.setBuffer(dst, offset: 0, index: 1)
+                e.setBytes(&dm, length: 16, index: 2); e.setBytes(&ball, length: ball.count * 16, index: 3)
+                e.setBytes(&nb, length: 4, index: 4)
+                e.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                e.endEncoding()
+            }
+            morphed = true
+        }
+        if morphed {
+            var dr = SIMD4<Int32>(Int32(nx), Int32(ny), Int32(nz), 2)
+            let e = cb.makeComputeCommandEncoder()!
+            e.setComputePipelineState(pipe("morph_select"))
+            e.setBuffer(B, offset: 0, index: 0); e.setBuffer(F, offset: 0, index: 1); e.setBuffer(A, offset: 0, index: 2)
+            e.setBytes(&dr, length: 16, index: 3)
+            e.dispatchThreads(grid, threadsPerThreadgroup: tg)
+            e.endEncoding()
+        }
         cb.commit()
         cb.waitUntilCompleted()
-        return B
+        return morphed ? A : B
     }
 }
 
@@ -673,6 +738,106 @@ enum MeshOps {
             }
         }
         return Array(out)
+    }
+
+    /// Bilateral normal filtering (Zheng et al. 2011) and vertex update to the filtered normals
+    /// (Sun et al. 2007); mesh.sculpt is the reference. Face normals are averaged over the faces
+    /// sharing a vertex with each face, weighted by area, by distance (sigmaS) and by normal
+    /// similarity (sigmaR on |n_i - n_j|): noise goes, creases stay.
+    static func sculpt(_ m: inout Mesh, pinned: [Bool], iters: Int, sigmaS: Float = 0.0015, sigmaR: Float = 0.3) {
+        let nv = m.vertices.count, nf = m.faces.count
+        guard nf > 0 else { return }
+        // vertex -> faces
+        var ptr = [Int](repeating: 0, count: nv + 1)
+        for f in m.faces { ptr[Int(f.x) + 1] += 1; ptr[Int(f.y) + 1] += 1; ptr[Int(f.z) + 1] += 1 }
+        for i in 0..<nv { ptr[i + 1] += ptr[i] }
+        var idx = [Int32](repeating: 0, count: ptr[nv])
+        var fill = Array(ptr[0..<nv])
+        for (fi, f) in m.faces.enumerated() {
+            for v in [Int(f.x), Int(f.y), Int(f.z)] { idx[fill[v]] = Int32(fi); fill[v] += 1 }
+        }
+        var V = m.vertices
+        let F = m.faces
+        var N = [SIMD3<Float>](repeating: .zero, count: nf), C = N
+        var A = [Float](repeating: 0, count: nf)
+        func geometry() {
+            V.withUnsafeBufferPointer { v in
+            N.withUnsafeMutableBufferPointer { n in C.withUnsafeMutableBufferPointer { c in A.withUnsafeMutableBufferPointer { a in
+                parallel(nf) { i in
+                    let f = F[i]
+                    let p = v[Int(f.x)], q = v[Int(f.y)], r = v[Int(f.z)]
+                    let x = simd_cross(q - p, r - p)
+                    let l = simd_length(x)
+                    a[i] = 0.5 * l
+                    n[i] = l > 0 ? x / l : .zero
+                    c[i] = (p + q + r) / 3
+                }
+            } } }
+            }
+        }
+        geometry()
+        let s2 = 2 * sigmaS * sigmaS, r2 = 2 * sigmaR * sigmaR
+        var M = N, out = N
+        for _ in 0..<iters {
+            M.withUnsafeBufferPointer { mm in C.withUnsafeBufferPointer { c in A.withUnsafeBufferPointer { a in
+            idx.withUnsafeBufferPointer { ix in out.withUnsafeMutableBufferPointer { o in
+                parallel(nf) { i in
+                    let f = F[i]
+                    var acc = SIMD3<Float>.zero
+                    for v in [Int(f.x), Int(f.y), Int(f.z)] {
+                        for q in ptr[v]..<ptr[v + 1] {
+                            let g = Int(ix[q])
+                            let d = c[i] - c[g], e = mm[i] - mm[g]
+                            acc += a[g] * exp(-simd_length_squared(d) / s2 - simd_length_squared(e) / r2) * mm[g]
+                        }
+                    }
+                    let l = simd_length(acc)
+                    o[i] = l > 0 ? acc / l : mm[i]
+                }
+            } } } } }
+            swap(&M, &out)
+        }
+        var W = V
+        for _ in 0..<(10 + iters / 4) {
+            geometry()
+            V.withUnsafeBufferPointer { v in M.withUnsafeBufferPointer { mm in C.withUnsafeBufferPointer { c in
+            A.withUnsafeBufferPointer { a in idx.withUnsafeBufferPointer { ix in W.withUnsafeMutableBufferPointer { w in
+                parallel(nv) { i in
+                    guard !pinned[i] else { w[i] = v[i]; return }
+                    var acc = SIMD3<Float>.zero
+                    var ws: Float = 0
+                    for q in ptr[i]..<ptr[i + 1] {
+                        let g = Int(ix[q])
+                        acc += a[g] * mm[g] * simd_dot(mm[g], c[g] - v[i])
+                        ws += a[g]
+                    }
+                    w[i] = ws > 0 ? v[i] + acc / ws : v[i]
+                }
+            } } } } } }
+            swap(&V, &W)
+        }
+        m.vertices = V
+    }
+
+    /// Integer offsets within `radius` voxels (mesh.ball), without the centre.
+    static func ball(radius r: Double) -> [SIMD4<Int32>] {
+        let n = Int(r)
+        var out: [SIMD4<Int32>] = []
+        for i in -n...n { for j in -n...n { for k in -n...n where (i, j, k) != (0, 0, 0) && Double(i * i + j * j + k * k) <= r * r + 1e-9 {
+            out.append(SIMD4(Int32(i), Int32(j), Int32(k), 0))
+        } } }
+        return out
+    }
+
+    static let sculptPolish = 5
+    static let closeFraction = 0.0      // mesh.CLOSE_FRACTION
+
+    /// body(i) for i in 0..<n, in chunks across cores.
+    static func parallel(_ n: Int, _ body: (Int) -> Void) {
+        let chunks = min(64, max(1, n / 4096))
+        DispatchQueue.concurrentPerform(iterations: chunks) { c in
+            for i in (n * c / chunks)..<(n * (c + 1) / chunks) { body(i) }
+        }
     }
 
     static func taubin(_ m: inout Mesh, _ adj: Adjacency, pinned: [Bool], iters: Int, lambda: Float = 0.5, mu: Float = -0.53) {

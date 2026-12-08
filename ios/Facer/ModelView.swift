@@ -308,6 +308,8 @@ struct AdjustSheet: View {
                     .pickerStyle(.segmented)
                 }
                 VStack(alignment: .leading, spacing: 14) {
+                    slider("Sculpt", intBinding(\.sculpt), 0...40, 1, s.sculpt == 0 ? "Off" : "\(s.sculpt)",
+                           note: "Removes the sensor's speckle and keeps edges: nose, lips, eyelids.")
                     slider("Radius", $s.radiusMM, 1...5, 0.25, String(format: "%g mm", s.radiusMM),
                            note: "How far the surface is averaged.")
                     slider("Strength", $s.strength, 0...1, 0.05, "\(Int((s.strength * 100).rounded()))%",
