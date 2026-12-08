@@ -15,7 +15,7 @@ import time
 import numpy as np
 
 from .icp import track
-from .pipeline import Params, model_pyramid, plausible, prepare_depth, pyramid
+from .pipeline import GyroGate, Params, gyro_sample, model_pyramid, plausible, prepare_depth, pyramid
 from .tsdf import TSDFVolume
 
 
@@ -57,7 +57,8 @@ def refine(sess, frame_ids, poses, vol: TSDFVolume, up, p: Params, passes=2, vox
            ok=None, depth_below_crown=0.46):
     """Returns (volume, poses, infos). poses: world<-camera per frame id, as from reconstruct();
     ok: per frame, whether the first pass tracked it (frames it lost have no usable pose and are
-    left out). A re-alignment that moves a frame implausibly far (pipeline.plausible) is dropped."""
+    left out). A re-alignment that moves a frame implausibly far (pipeline.plausible) or turns it
+    away from the gyro (pipeline.GyroGate) is dropped."""
     intr = sess.intrinsics
     fuse_opts = fuse_opts or dict(subpix=p.subpix, angle_weight=p.angle_weight)
     poses = [np.array(T) for T in poses]
@@ -83,6 +84,13 @@ def refine(sess, frame_ids, poses, vol: TSDFVolume, up, p: Params, passes=2, vox
             new.append(T2)
             infos.append(info)
         rms = np.array([i.get("rms", np.inf) if i.get("ok") else np.inf for i in infos])
+        if p.gyro_tol_deg is not None:
+            # a re-alignment that turns the frame away from the gyro slid (GyroGate): drop it
+            passed = GyroGate.filter(new, [gyro_sample(sess, fi) for fi in frame_ids], np.isfinite(rms),
+                                     p.gyro_tol_deg, p.gyro_rate_deg_s)
+            for k in np.nonzero(np.isfinite(rms) & ~np.array(passed, bool))[0]:
+                rms[k] = np.inf
+                infos[k] = dict(infos[k], ok=False, gyro_gated=True)
         thr = max_rms if max_rms is not None else 2.5 * np.median(rms[np.isfinite(rms)])
         use = rms <= thr
         vs = voxel or vol.voxel

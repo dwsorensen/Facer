@@ -60,6 +60,19 @@ struct MeshSettings: Codable, Equatable {
             (neckCutCM, radiusMM, strength, polish, fillSmooth, sculpt, thinMM, drapeMM)
     }
 
+    /// Settings saved by an older app, with the knobs it didn't have yet at today's defaults:
+    /// for the settings new scans start with (AppSettings.mesh), where a knob the user never saw
+    /// was not turned off by them. A stored model's own settings decode through init(from:)
+    /// instead, with those knobs off, as the model was built.
+    static func upgrading(_ data: Data) -> MeshSettings? {
+        guard var stored = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let d = try? JSONEncoder().encode(MeshSettings()),
+              let defaults = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return nil }
+        for (k, v) in defaults where stored[k] == nil { stored[k] = v }
+        guard let merged = try? JSONSerialization.data(withJSONObject: stored) else { return nil }
+        return try? JSONDecoder().decode(MeshSettings.self, from: merged)
+    }
+
     // settings saved before `sculpt` existed decode with sculpt off (as they were built)
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)

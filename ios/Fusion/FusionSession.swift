@@ -19,6 +19,8 @@ struct FusionSession {
     struct Frame {
         var depthFile: String
         var gravityDevice: SIMD3<Double>?
+        var attitudeDevice: simd_quatd? = nil     // CoreMotion attitude, reference <- device
+        var t: Double? = nil                      // capture time, seconds
     }
 
     let root: URL
@@ -62,7 +64,11 @@ struct FusionSession {
             if let a = f["gravity_device"] as? [NSNumber], a.count == 3 {
                 g = SIMD3(a[0].doubleValue, a[1].doubleValue, a[2].doubleValue)
             }
-            return Frame(depthFile: d, gravityDevice: g)
+            var q: simd_quatd?
+            if let a = f["attitude_device_wxyz"] as? [NSNumber], a.count == 4 {
+                q = simd_normalize(simd_quatd(ix: a[1].doubleValue, iy: a[2].doubleValue, iz: a[3].doubleValue, r: a[0].doubleValue))
+            }
+            return Frame(depthFile: d, gravityDevice: g, attitudeDevice: q, t: (f["t"] as? NSNumber)?.doubleValue)
         }
 
         let n = intrinsics.width * intrinsics.height
@@ -114,6 +120,12 @@ struct FusionSession {
             for p in 0..<min(n, u.count) { out[p] = Float(UInt16(littleEndian: u[p])) * scale }
         }
         return out
+    }
+
+    /// Frame i's gyro attitude in camera axes (session.attitude_camera) and time, for GyroGate.
+    func gyro(_ i: Int) -> GyroSample? {
+        guard let q = frames[i].attitudeDevice, let t = frames[i].t else { return nil }
+        return GyroSample(R: simd_double3x3(q) * cameraFromDevice.transpose, t: t)
     }
 
     /// Unit gravity direction in camera axes for frame i.

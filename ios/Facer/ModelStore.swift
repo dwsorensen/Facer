@@ -44,8 +44,8 @@ enum AppSettings {
     /// The mesh settings new scans start with: whatever was last chosen in the editor.
     static var mesh: MeshSettings {
         get {
-            guard let d = UserDefaults.standard.data(forKey: meshKey),
-                  let s = try? JSONDecoder().decode(MeshSettings.self, from: d) else { return MeshSettings() }
+            // knobs added since they were saved start at today's defaults, not off
+            guard let d = UserDefaults.standard.data(forKey: meshKey), let s = MeshSettings.upgrading(d) else { return MeshSettings() }
             return s
         }
         set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: meshKey) }
@@ -252,8 +252,8 @@ enum ModelBuilder {
             if Task.isCancelled { throw Cancelled() }
             let d = try s.readDepth(i)
             if i == 0 {
-                try eng.begin(depth: d, gravityCamera: s.gravityCamera(0))
-            } else if !eng.add(depth: d).ok {
+                try eng.begin(depth: d, gravityCamera: s.gravityCamera(0), gyro: s.gyro(0))
+            } else if !eng.add(depth: d, gyro: s.gyro(i)).ok {
                 lost += 1
             }
             if i % 3 == 0 || i == n - 1 { progress(i + 1, n, lost, (eng.infos.last?.rmsMetres ?? 0) * 1e3) }

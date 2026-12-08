@@ -52,7 +52,10 @@ cd ../python && .venv/bin/python scripts/evaluate_outputs.py data/synth_baseline
 
 Writes poses.json, head.ply, head.stl and volume.bin (and checks that the stored volume re-meshes
 to the same surface). Other flags: `--cut CM`, `--preset crisp|natural|smooth|soft`, `--preview`
-(the live view's shading of the last frame). Measured on an M1 Pro (Dec 7 2026), with `--python`:
+(the live view's shading of the last frame), `--live-skip N` (the live pass sees every N-th
+frame, as on the phone when its GPU falls behind), `--no-gyro` (live pass without the gyro
+check), `--detail MM` (the detail pass; also writes detail.json with its per-frame poses, fit
+and which frames it fused). Measured on an M1 Pro (Dec 7 2026), with `--python`:
 
 | | Python (numba, CPU) | Metal (facerfuse) |
 |---|---|---|

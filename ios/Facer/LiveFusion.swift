@@ -72,8 +72,8 @@ final class LiveFusion {
     }
 
     /// One depth frame (DepthFloat32, sensor orientation) with gravity in camera axes; `frame`:
-    /// its index in the saved session.
-    func push(_ map: CVPixelBuffer, frame: Int, gravityCamera: SIMD3<Double>?, display: DepthDisplay) {
+    /// its index in the saved session; `gyro`: its attitude in camera axes (FusionEngine.add).
+    func push(_ map: CVPixelBuffer, frame: Int, gravityCamera: SIMD3<Double>?, gyro: GyroSample?, display: DepthDisplay) {
         let ok = lock.withLock { () -> Bool in
             if backlog >= maxBacklog { skipped += 1; return false }
             backlog += 1
@@ -87,10 +87,10 @@ final class LiveFusion {
             var tracking = true
             if !self.started {
                 // waits for a frame with something in it
-                guard (try? eng.begin(depth: depth, gravityCamera: gravityCamera)) != nil else { return }
+                guard (try? eng.begin(depth: depth, gravityCamera: gravityCamera, gyro: gyro)) != nil else { return }
                 self.started = true
             } else {
-                tracking = eng.add(depth: depth, gap: frame - (self.frameIds.last ?? frame - 1)).ok
+                tracking = eng.add(depth: depth, gap: frame - (self.frameIds.last ?? frame - 1), gyro: gyro).ok
                 self.lostRun = tracking ? 0 : self.lostRun + 1
             }
             self.frameIds.append(frame)

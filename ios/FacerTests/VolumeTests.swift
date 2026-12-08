@@ -121,6 +121,16 @@ final class VolumeTests: XCTestCase {
         XCTAssertEqual(dec?.thinMM, 0)
         XCTAssertEqual(dec?.drapeMM, 0)
         XCTAssertEqual(dec?.preset, .crisp)
+        // ...but as the settings new scans start with, the knobs they never had take today's
+        // defaults, and the ones they had are kept
+        let up = MeshSettings.upgrading(old)
+        XCTAssertEqual(up?.sculpt, MeshSettings().sculpt)
+        XCTAssertEqual(up?.thinMM, MeshSettings().thinMM)
+        XCTAssertEqual(up?.drapeMM, MeshSettings().drapeMM)
+        XCTAssertEqual(up?.fillSmooth, 10)
+        var off = MeshSettings()
+        off.sculpt = 0
+        XCTAssertEqual(MeshSettings.upgrading(try JSONEncoder().encode(off))?.sculpt, 0)   // chosen off stays off
     }
 
     func testSmoothingReducesRoughness() throws {

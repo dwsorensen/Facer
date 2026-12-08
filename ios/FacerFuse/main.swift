@@ -49,6 +49,7 @@ let detailTrunc = option("--detail-trunc").flatMap(Double.init).map { $0 / 1000 
 let liveSkip = option("--live-skip").flatMap(Int.init) ?? 1     // first pass sees every n-th frame (phone GPU behind)
 let budgetMB = option("--budget-mb").flatMap(Int.init)             // detail pass memory budget
 let noGate = flag("--no-gate")
+let noGyro = flag("--no-gyro")                                      // live pass without the gyro check
 var settings = python ? MeshSettings.python : MeshSettings()
 if let c = option("--cut").flatMap(Double.init) { settings.neckCutCM = c }
 if let v = option("--radius").flatMap(Double.init) { settings.radiusMM = v }
@@ -131,9 +132,9 @@ do {
         tRead += Date().timeIntervalSince(a)
         let b = Date()
         if i == 0 {
-            try eng.begin(depth: d, gravityCamera: s.gravityCamera(0))
+            try eng.begin(depth: d, gravityCamera: s.gravityCamera(0), gyro: noGyro ? nil : s.gyro(i))
         } else {
-            let info = eng.add(depth: d, gap: liveSkip)
+            let info = eng.add(depth: d, gap: liveSkip, gyro: noGyro ? nil : s.gyro(i))
             if i % 50 == 0 || !info.ok {
                 print(String(format: "frame %4d  ok %@  pairs %5d  rms %.2f mm", i, info.ok ? "y" : "n", info.pairs, info.rmsMetres * 1e3))
             }
@@ -153,6 +154,10 @@ do {
                      st.dims.x, st.dims.y, st.dims.z, st.voxel * 1000, mm, st.medianFitMM, st.used, st.frames, Date().timeIntervalSince(a),
                      Double(DetailPass.peakBytes(size: SIMD3(Double(st.dims.x), Double(st.dims.y), Double(st.dims.z)) * st.voxel, voxel: st.voxel)) / 1e6))
         model = fine
+        func rows4(_ T: simd_double4x4) -> [[Double]] { (0..<4).map { r in (0..<4).map { c in T[c][r] } } }
+        let dj: [String: Any] = ["poses_world_from_camera": st.poses.map(rows4), "start_poses": P.map(rows4), "start_ok": ok,
+                                 "rms_mm": st.rmsMM.map { $0.isFinite ? $0 : -1 }, "fused": st.fused]
+        try JSONSerialization.data(withJSONObject: dj).write(to: out.appendingPathComponent("detail.json"))
     }
     let c = Date()
     guard let mesh = model.extractMesh(settings) else { fail("no surface") }

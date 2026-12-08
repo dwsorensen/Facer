@@ -402,7 +402,9 @@ extension CaptureController: AVCaptureDataOutputSynchronizerDelegate {
         writer.append(depthData: depth, color: colorBuffer, time: t, motion: m)
         var gCam: SIMD3<Double>?
         if let g = m?.gravity, simd_length(g) > 0 { gCam = simd_normalize(cameraFromDevice * g) }
-        live.push(depth.depthDataMap, frame: writer.frameCount - 1, gravityCamera: gCam, display: display)
+        // the same attitude and time the session saves for this frame (FusionSession.gyro)
+        let gyro = m.map { GyroSample(R: simd_double3x3($0.quaternion) * cameraFromDevice.transpose, t: t) }
+        live.push(depth.depthDataMap, frame: writer.frameCount - 1, gravityCamera: gCam, gyro: gyro, display: display)
         if writer.frameCount % 5 == 0 {
             let n = writer.frameCount
             DispatchQueue.main.async { self.savedFrames = n }

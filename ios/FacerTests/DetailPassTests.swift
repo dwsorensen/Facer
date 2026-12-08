@@ -32,4 +32,25 @@ final class DetailPassTests: XCTestCase {
         XCTAssertLessThanOrEqual(DetailPass.peakBytes(size: size, voxel: v), need / 2)
         XCTAssertLessThan(v, 0.00075 * 1.4)   // halving the memory: ~2^(1/3) coarser
     }
+
+    func testGyroGatePassesDriftAndStopsAFalseLock() {
+        // a camera orbiting at 30 deg/s, 12 frames/s; the person turns slowly (5 deg/s) relative to
+        // the room, so tracking and gyro drift apart; frames 20-27 are a false lock 20 deg off
+        func rot(_ deg: Double, _ axis: SIMD3<Double>) -> simd_double3x3 { simd_double3x3(simd_quatd(angle: deg * .pi / 180, axis: axis)) }
+        let n = 40
+        var poses: [simd_double4x4] = [], gyro: [GyroSample?] = []
+        for k in 0..<n {
+            let t = Double(k) / 12
+            let Rg = rot(30 * t, [0, 1, 0]) * rot(10, [1, 0, 0])                  // reference <- camera
+            var R = rot(-5 * t, [0, 1, 0]) * Rg                                       // world (person) <- camera
+            if (20..<28).contains(k) { R = rot(20, [0, 0, 1]) * R }
+            poses.append(FusionMath.pose(R, .zero))
+            gyro.append(k == 5 ? nil : GyroSample(R: Rg, t: t))                       // one frame without a sample
+        }
+        let ok = (0..<n).map { $0 != 3 }                                              // one frame lost by tracking
+        let pass = GyroGate.filter(poses, gyro, ok: ok)
+        XCTAssertEqual(pass[3], false)
+        XCTAssertEqual(pass[5], true)
+        XCTAssertEqual(pass.enumerated().filter { !$0.element }.map(\.offset), [3] + Array(20..<28))
+    }
 }

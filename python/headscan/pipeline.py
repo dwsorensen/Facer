@@ -44,6 +44,10 @@ class Params:
     gate_move: float = 0.04
     gate_rot_deg: float = 15.0
     max_fuse_rms: float = 0.003    # tracked but fit worse than this: keep the pose, don't fuse
+    # Gyro check (GyroGate): a tracked rotation more than gyro_tol_deg + gyro_rate_deg_s * dt off
+    # the gyro, relative to the last frame that passed, is a false lock. None: off.
+    gyro_tol_deg: float | None = 3.0
+    gyro_rate_deg_s: float = 10.0
     frame_step: int = 1            # use every n-th frame
     max_frames: int | None = None
     head_center_offset: float = 0.08   # metres behind the first frame's face points
@@ -70,6 +74,52 @@ def plausible(T, T_pred, pivot, p: Params, slack=1.0) -> bool:
     D = T[:3, :3].T @ T_pred[:3, :3]
     ang = np.degrees(np.arccos(np.clip((np.trace(D) - 1) / 2, -1, 1)))
     return np.linalg.norm(a - b) <= p.gate_move * slack and ang <= min(p.gate_rot_deg * slack, 180)
+
+
+class GyroGate:
+    """A tracked rotation that disagrees with the gyro is a false lock: ICP slid round the
+    near-spherical crown seen from above, or locked onto the wrong surface, while its fit stayed
+    good. Tracking measures the camera relative to the person and the gyro relative to the room,
+    so A = R_tracked @ R_gyro.T is constant while the person sits still and drifts slowly when
+    they move. A frame passes when its A is within tol_deg + rate_deg_s * dt of the last frame
+    that passed (dt seconds ago): slow drift always passes, a sudden 20-120 degree false lock
+    stays out until tracking comes back. On 20261208-080502 the live track slid 20-35 degrees off
+    the gyro over its last 20 frames (camera above the head), and those frames carved the neck
+    out of the detail model. Twin of GyroGate in ios/Fusion/FusionEngine.swift."""
+
+    def __init__(self, tol_deg=3.0, rate_deg_s=10.0):
+        self.tol, self.rate, self.last = tol_deg, rate_deg_s, None
+
+    def consistent(self, R, R_att, t) -> bool:
+        """R: world <- camera from tracking; R_att: reference <- camera from the gyro (None: pass)."""
+        if R_att is None or t is None or self.last is None:
+            return True
+        A0, t0 = self.last
+        D = (R @ R_att.T) @ A0.T
+        ang = np.degrees(np.arccos(np.clip((np.trace(D) - 1) / 2, -1, 1)))
+        return ang <= self.tol + self.rate * max(t - t0, 0.0)
+
+    def accept(self, R, R_att, t):
+        if R_att is not None and t is not None:
+            self.last = (R @ R_att.T, t)
+
+    @staticmethod
+    def filter(poses, gyro, ok, tol_deg=3.0, rate_deg_s=10.0):
+        """For a sequence in time order (gyro[k] = (R_att, t) or None): which ok frames pass."""
+        g, out = GyroGate(tol_deg, rate_deg_s), []
+        for T, s, k in zip(poses, gyro, ok):
+            R_att, t = s if s is not None else (None, None)
+            passed = bool(k) and g.consistent(T[:3, :3], R_att, t)
+            if passed:
+                g.accept(T[:3, :3], R_att, t)
+            out.append(passed)
+        return out
+
+
+def gyro_sample(sess, i):
+    """(reference <- camera from the gyro, capture time) of frame i, or None."""
+    R = sess.attitude_camera(i)
+    return None if R is None else (R, sess.frames[i].t)
 
 
 def gravity_aligned_frame(g_cam):
@@ -157,6 +207,9 @@ def reconstruct(sess: Session, p: Params | None = None, progress=None) -> Result
     vel = np.eye(4)
     lost_run = 0
     R_att_prev = sess.attitude_camera(ids[0])
+    gate = GyroGate(p.gyro_tol_deg, p.gyro_rate_deg_s) if p.gyro_tol_deg is not None else None
+    if gate:
+        gate.accept(T_wc0[:3, :3], R_att_prev, sess.frames[ids[0]].t)
     for count, fi in enumerate(ids[1:], 1):
         d, fuse = prepare_depth(sess.read_depth(fi), p)
         meas, intrs = pyramid(d, intr, p)
@@ -177,6 +230,10 @@ def reconstruct(sess: Session, p: Params | None = None, progress=None) -> Result
         slack = min(p.frame_step + lost_run, 4)
         if info.get("ok") and not plausible(T, T_pred, pivot, p, slack):
             info = dict(info, ok=False, gated=True)
+        if info.get("ok") and gate and not gate.consistent(T[:3, :3], R_att, sess.frames[fi].t):
+            info = dict(info, ok=False, gyro_gated=True)
+        if info.get("ok") and gate:
+            gate.accept(T[:3, :3], R_att, sess.frames[fi].t)
         lost_run = 0 if info.get("ok") else lost_run + 1
         if not info.get("ok"):
             # lost: hold the last good pose (not the extrapolation, which runs away) and don't

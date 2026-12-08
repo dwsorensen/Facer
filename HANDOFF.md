@@ -1,5 +1,54 @@
 # Handoff: Facer (formerly HeadScan) prototype
 
+## Update, Dec 8 2026 morning: gyro check (first phone scan with the detail pass)
+
+Daniel's scan 20261208-080502 (front and sides, then the phone over the head to see the crown):
+the live model looked fine, the detail-pass model came out with holes through the jaw, neck and
+side of the head. On the phone the memory gate chose a 1.108 mm grid.
+
+* **Cause**: false locks at the end of the scan. With the phone above the head, the crown is a
+  near-spherical cap; ICP can turn the frame about the head centre without hurting the fit. The
+  live pass on the phone skips frames (GPU behind), and with every 2nd frame (`facerfuse
+  --live-skip 2` reproduces the phone's volume: same 41 cm deep crop box, same wedge) its last 13
+  frames ended up 115° off the gyro while still "tracked"; the detail pass re-aligned and fused
+  them (head-only fit 2.1–2.8 mm, under its 2.5 × median cut of 2.9 mm). Seen from the wrong
+  place, they marked a wedge through the neck and head as free space. Even with every frame the
+  live track slid 20–35° off the gyro over the last 20 frames, and the detail pass turned
+  frames 290–330 by up to 19°.
+* **Fix: GyroGate** (FusionEngine.swift, pipeline.py). Tracking measures the camera relative to
+  the person, the gyro relative to the room, so A = R_tracked · R_gyroᵀ is constant while the
+  person sits still. A frame passes if its A is within 3° + 10°/s × (time since the last frame
+  that passed) of that frame's A: slow drift always passes (on 080502 A drifts by up to 11°
+  over the orbit), a sudden false lock stays out for seconds. Used in the live tracker (a
+  failing frame counts as lost) and on every detail-pass round's re-aligned poses (a failing
+  frame is not fused). Rejections: 212542 1/223 frames, 220024 31/703 (all in its last 10 s,
+  again the phone over the head), 080502 15/345 (the last 20 frames).
+* **Result**, tunnels through the mesh (genus = (2 − Euler characteristic)/2, the "not
+  watertight" Daniel saw; there were never open edges), split at 22 cm below the crown:
+
+  | 080502, detail 1.108 mm | head | body |
+  |---|---|---|
+  | phone's model (his saved settings) | 191 | 161 |
+  | Mac, live every 2nd frame, before | 169 | 119 |
+  | same, with GyroGate | 13 | 148 |
+  | same, with GyroGate and default finish | 0 | 1 |
+  | live 1.5 mm model, default finish | 0 | 0 |
+
+  212542: 3 → 2 (head), 0 → 0 (body), renders unchanged. 220024: 15 → 6, 11 → 8; the hood
+  sponge has fewer holes. Synthetic baseline unchanged (drift 1.668 mm, skin RMS 0.116 mm).
+  Python's refine on 080502 at 1.108 mm: 305/345 frames fused (Metal 306), genus 0 / 1.
+* **Saved editor settings**: the phone's model was built with sculpt, thin bits and clothing
+  off, because Daniel's editor settings were saved before those existed and decoded as off.
+  The settings new scans start with (AppSettings.mesh) now take today's defaults for knobs they
+  never had (MeshSettings.upgrading); a stored model's own settings still decode with them off.
+  The remaining body tunnels in the table (148) are what thin bits and clothing remove.
+* facerfuse: `--no-gyro` (live pass without the check); with `--detail` it also writes
+  detail.json (per-frame re-aligned poses, starting poses, fit, fused).
+* Still open: a better pose for those end-of-scan frames (the gyro rotation as the ICP's
+  prediction while lost, `use_imu` in pipeline.py, would let them re-lock instead of being
+  dropped); phone timing of the detail pass (080502: 53.6 s for the whole scan on the phone,
+  1.108 mm grid).
+
 ## Update, Dec 8 2026 early morning: statue finish, detail pass, tracking gate
 
 Overnight goal: a clean, natural, printable "statue" from Daniel's two real scans

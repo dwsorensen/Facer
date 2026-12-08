@@ -17,6 +17,10 @@ enum DetailPass {
         var seconds: Double
         var dims: SIMD3<Int32>
         var voxel: Double          // what was used (the memory gate may have coarsened it)
+        var poses: [simd_double4x4] = []   // per frame, after the last round
+        var rmsMM: [Double] = []           // per frame, last round's head-only fit (inf: lost)
+        var fused: [Bool] = []             // per frame, whether the last round fused it
+        var gyroDropped = 0                // last round: re-alignments the gyro check turned away
     }
 
     /// Bytes at peak for a fine volume of this size: tsdf + weight (8 per voxel) while fusing,
@@ -113,6 +117,8 @@ enum DetailPass {
         var cur = poses
         var used = 0
         var fit = 0.0
+        var fusedFlags: [Bool] = [], lastRms: [Double] = []
+        var gyroDropped = 0, lastGyroDropped = 0
         let total = passes * frames.count * 2
         var done = 0
         for pass in 0..<passes {
@@ -133,24 +139,33 @@ enum DetailPass {
                 done += 1
                 if done % 5 == 0 { progress(done, total) }
             }
+            // a re-alignment that turns the frame away from the gyro slid (GyroGate): drop it
+            let passed = GyroGate.filter(aligned, frames.map { s.gyro($0) }, ok: rms.map(\.isFinite))
+            for k in rms.indices where rms[k].isFinite && !passed[k] { rms[k] = .infinity; gyroDropped += 1 }
             let finite = rms.filter(\.isFinite).sorted()
             guard !finite.isEmpty else { throw FusionError.message("The detail pass lost every frame.") }
             let thr = 2.5 * finite[finite.count / 2]
             fine.place(origin: box.origin, up: coarse.up)
             used = 0
+            fusedFlags = []
             for (f, (T, r)) in zip(frames, zip(aligned, rms)) {
                 if cancelled() { throw ModelCancelled() }
                 if r <= thr {
                     fine.fuse(depth: try s.readDepth(f), pose: T)
                     used += 1
                 }
+                fusedFlags.append(r <= thr)
                 done += 1
                 if done % 5 == 0 { progress(done, total) }
             }
             fit = FusionMath.median(finite) * 1e3
             cur = aligned
+            lastRms = rms
+            lastGyroDropped = gyroDropped
+            gyroDropped = 0
         }
-        return (fine, Stats(frames: frames.count, used: used, medianFitMM: fit, seconds: Date().timeIntervalSince(t0), dims: fine.dims, voxel: voxel))
+        return (fine, Stats(frames: frames.count, used: used, medianFitMM: fit, seconds: Date().timeIntervalSince(t0), dims: fine.dims, voxel: voxel,
+                           poses: cur, rmsMM: lastRms.map { $0 * 1e3 }, fused: fusedFlags, gyroDropped: lastGyroDropped))
     }
 }
 

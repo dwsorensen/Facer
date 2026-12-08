@@ -140,3 +140,27 @@ def test_drape_cleans_below_the_chin_only():
     assert (F[head] < 0).all() and np.array_equal(out[head], F[head])
     assert (F[body] < 0).all() and (out[body] > 0).all()
     assert (out[Y < cut] > 0).all() and (out[(Y > cut + 0.001) & (Y < cut + 0.003) & (np.abs(X - 0.032) < 0.005) & (np.abs(Z - 0.032) < 0.005)] < 0).all()
+
+
+def test_gyro_gate_passes_drift_and_stops_a_false_lock():
+    # twin of DetailPassTests.testGyroGatePassesDriftAndStopsAFalseLock
+    from scipy.spatial.transform import Rotation
+    from headscan.pipeline import GyroGate
+
+    def rot(deg, axis):
+        return Rotation.from_rotvec(np.radians(deg) * np.asarray(axis, float)).as_matrix()
+
+    poses, gyro = [], []
+    for k in range(40):
+        t = k / 12
+        Rg = rot(30 * t, [0, 1, 0]) @ rot(10, [1, 0, 0])
+        R = rot(-5 * t, [0, 1, 0]) @ Rg
+        if 20 <= k < 28:
+            R = rot(20, [0, 0, 1]) @ R
+        T = np.eye(4)
+        T[:3, :3] = R
+        poses.append(T)
+        gyro.append(None if k == 5 else (Rg, t))
+    ok = [k != 3 for k in range(40)]
+    passed = GyroGate.filter(poses, gyro, ok)
+    assert [k for k, p in enumerate(passed) if not p] == [3] + list(range(20, 28))

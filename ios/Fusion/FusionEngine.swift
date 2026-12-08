@@ -118,6 +118,9 @@ final class FusionEngine {
     private var tPrev = matrix_identity_double4x4
     private var velocity = matrix_identity_double4x4
     private var lostRun = 0               // consecutive lost frames (loosens the gate)
+    private var gyroGate = GyroGate()
+    /// Frames the gyro check turned away (counted as lost).
+    private(set) var gyroRejected = 0
 
     init(intrinsics: FusionIntrinsics, remap: [Int32], params: FusionParams = FusionParams(), device: MTLDevice? = nil) throws {
         guard let dev = device ?? MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { throw FusionError.noMetal }
@@ -174,6 +177,8 @@ final class FusionEngine {
         lostRun = 0
         velocity = matrix_identity_double4x4
         tPrev = matrix_identity_double4x4
+        gyroGate.reset()
+        gyroRejected = 0
     }
 
     /// Depth beyond this is free space ("exclude beyond"); takes effect from the next frame.
@@ -361,7 +366,7 @@ final class FusionEngine {
     // MARK: - public API
 
     /// Start a reconstruction from the first frame: world frame from gravity, volume placement.
-    func begin(depth raw: [Float], gravityCamera g: SIMD3<Double>?) throws {
+    func begin(depth raw: [Float], gravityCamera g: SIMD3<Double>?, gyro: GyroSample? = nil) throws {
         reset()
         run { cb in encodePrepare(cb, raw: raw) }
         let T0 = FusionMath.gravityAlignedFrame(g ?? SIMD3(0, 1, 0))
@@ -392,6 +397,7 @@ final class FusionEngine {
         infos = [FrameInfo(ok: true, pairs: 0, rmsMetres: 0)]
         tPrev = T0
         velocity = matrix_identity_double4x4
+        gyroGate.accept(FusionMath.rotation(T0), gyro)
     }
 
     /// Point-to-plane ICP of the prepared frame (encodePrepare + encodePyramid) against the
@@ -469,8 +475,10 @@ final class FusionEngine {
 
     /// Track and fuse one more frame. Returns what the tracker found. `gap`: session frames
     /// since the previous one given here (more than 1 when the live view skipped some).
+    /// `gyro`: the frame's gyro attitude; a tracked rotation that disagrees with it (GyroGate)
+    /// counts as lost.
     @discardableResult
-    func add(depth raw: [Float], gap: Int = 1) -> FrameInfo {
+    func add(depth raw: [Float], gap: Int = 1, gyro: GyroSample? = nil) -> FrameInfo {
         let tPred = velocity * tPrev
         run { cb in
             encodePrepare(cb, raw: raw)
@@ -483,6 +491,8 @@ final class FusionEngine {
         // the gate widens with the frame gap and with every frame lost in a row: after a loss
         // the prediction is the held pose, and the camera has kept moving
         if info.ok && !plausible(T, tPred, pivot, slack: Double(min(max(gap, 1) + lostRun, 4))) { info.ok = false }
+        if info.ok && !gyroGate.consistent(FusionMath.rotation(T), gyro) { info.ok = false; gyroRejected += 1 }
+        if info.ok { gyroGate.accept(FusionMath.rotation(T), gyro) }
         lostRun = info.ok ? 0 : lostRun + 1
         if !info.ok {
             // lost: hold the last good pose (the extrapolation runs away) and don't fuse; the
@@ -506,6 +516,59 @@ final class FusionEngine {
         let ang = acos(min(max((D[0][0] + D[1][1] + D[2][2] - 1) / 2, -1), 1)) * 180 / .pi
         return simd_length(SIMD3(a.x - b.x, a.y - b.y, a.z - b.z)) <= params.gateMove * slack
             && ang <= min(params.gateRotDeg * slack, 180)
+    }
+}
+
+// MARK: - gyro check
+
+/// The gyro's attitude of one frame: reference <- camera rotation, and the frame's time (s).
+struct GyroSample {
+    var R: simd_double3x3
+    var t: Double
+}
+
+/// pipeline.py GyroGate. A tracked rotation that disagrees with the gyro is a false lock: ICP
+/// slid round the near-spherical crown seen from above, or locked onto the wrong surface, while
+/// its fit stayed good. Tracking measures the camera relative to the person and the gyro relative
+/// to the room, so A = R_tracked * R_gyro^T is constant while the person sits still and drifts
+/// slowly when they move. A frame passes when its A is within tolDeg + rateDegPerS * dt of the
+/// last frame that passed (dt seconds ago); slow drift always passes, a sudden 20-120 degree
+/// false lock stays out until tracking comes back. On 20261208-080502 the live track slid 20-35
+/// degrees off the gyro over its last 20 frames (camera above the head), and those frames carved
+/// the neck out of the detail model.
+struct GyroGate {
+    var tolDeg = 3.0
+    var rateDegPerS = 10.0
+    private var last: (A: simd_double3x3, t: Double)?
+
+    static func angleDeg(_ D: simd_double3x3) -> Double {
+        acos(min(max((D[0][0] + D[1][1] + D[2][2] - 1) / 2, -1), 1)) * 180 / .pi
+    }
+
+    /// R: world <- camera from tracking. No gyro sample, or nothing passed yet: true.
+    func consistent(_ R: simd_double3x3, _ g: GyroSample?) -> Bool {
+        guard let g, let last else { return true }
+        let A = R * g.R.transpose
+        return GyroGate.angleDeg(A * last.A.transpose) <= tolDeg + rateDegPerS * max(g.t - last.t, 0)
+    }
+
+    mutating func accept(_ R: simd_double3x3, _ g: GyroSample?) {
+        if let g { last = (R * g.R.transpose, g.t) }
+    }
+
+    mutating func reset() { last = nil }
+
+    /// For a whole sequence in time order: which of the `ok` frames pass (the others stay false).
+    static func filter(_ poses: [simd_double4x4], _ gyro: [GyroSample?], ok: [Bool],
+                       tolDeg: Double = 3, rateDegPerS: Double = 10) -> [Bool] {
+        var gate = GyroGate(tolDeg: tolDeg, rateDegPerS: rateDegPerS)
+        return poses.indices.map { k in
+            guard ok[k] else { return false }
+            let R = FusionMath.rotation(poses[k])
+            guard gate.consistent(R, gyro[k]) else { return false }
+            gate.accept(R, gyro[k])
+            return true
+        }
     }
 }
 
