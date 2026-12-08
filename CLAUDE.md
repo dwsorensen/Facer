@@ -65,6 +65,10 @@ On Linux, open3d needs `libegl1 libgl1` from apt. On macOS pip wheels are self-c
 
 ## Working style
 
+* **Push freely.** The remote is `github.com/dwsorensen/Facer` (branch `main`). Daniel wants
+  agents to commit and push to it whenever a feature is done and tests pass; no need to ask
+  first. Keep commits focused, with messages that say what changed and why. Never force-push or
+  rewrite history that's already on the remote.
 * Data (`python/data/`) and meshes are gitignored; figures and results.json are committed.
 * When changing the pipeline, re-run `scripts/demo.py --all` and compare with out/SUMMARY.md.
 * Daniel (the owner) is an experimental physicist (single-photon detectors, metrology): be
