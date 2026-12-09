@@ -25,7 +25,8 @@ python/headscan/     reconstruction library
   distortion.py      Apple lens-distortion lookup table -> pinhole depth
   synth/             procedural ground-truth head, TrueDepth-like sensor model, orbit generator
   evaluate.py, report.py, viz.py   benchmark metrics and figures
-python/scripts/      demo.py (synthetic benchmark), reconstruct.py (any session), check_gravity.py
+python/scripts/      demo.py (synthetic benchmark), reconstruct.py (any session), check_gravity.py,
+                     preview_vs_final.py (live preview vs each stage of the final model)
 python/tests/        fast unit tests
 docs/FORMAT.md       the contract between the app and the pipeline
 ```
@@ -40,6 +41,7 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requi
 .venv/bin/python scripts/demo.py --all            # all variants + out/SUMMARY.md
 .venv/bin/python scripts/reconstruct.py SESSION_DIR_OR_ZIP --out out/NAME
 .venv/bin/python scripts/check_gravity.py SESSION_DIR_OR_ZIP out/NAME/poses.json
+.venv/bin/python scripts/preview_vs_final.py SESSION_DIR_OR_ZIP --out out/NAME_pvf   # ~20 min for 700 frames
 
 cd ios && xcodegen && open Facer.xcodeproj        # needs: brew install xcodegen
 xcodebuild test -project Facer.xcodeproj -scheme Facer \
