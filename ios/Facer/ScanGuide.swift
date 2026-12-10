@@ -1,77 +1,50 @@
-// Eyes-free scan guidance. With the front camera the screen faces the person being scanned,
-// so the operator gets everything by sound and touch:
+// Scan guidance by touch. With the front camera the screen faces the person being scanned, so
+// the operator gets the cues through the phone in their hand (no sound: spoken cues were removed
+// on request, Dec 9 2026):
 //
-//   * distance:  spoken "closer" / "back" when the face is out of the 25–45 cm band,
-//                a warning buzz when depth disappears entirely
+//   * distance:  a warning buzz when depth disappears entirely
 //   * pace:      a light haptic tick every 10 degrees of progress
-//   * speed:     "slower" when turning about the vertical faster than ~35 degrees per second
-//   * progress:  "quarter", "halfway", "three quarters", then the instruction for the
-//                second, higher loop, then "done"
+//   * progress:  a success buzz at the end of each loop; the ring under the shutter fills
 //
 // The operator walks around a seated subject, phone in portrait, screen to the subject.
 // Progress comes from the phone's net rotation about the vertical (gyro).
-//
-// UNTESTED: thresholds are first guesses; tune them on the device.
 
-import AVFoundation
 import UIKit
 import simd
 
 final class ScanGuide {
     var nearLimit: Float = 0.25
     var farLimit: Float = 0.45
-    var maxDegreesPerSecond = 35.0
     var loops = 2
 
     private var active = false
-    private let speech = AVSpeechSynthesizer()
     private let tick = UIImpactFeedbackGenerator(style: .light)
     private let warn = UINotificationFeedbackGenerator()
-    private var lastSaid: [String: Double] = [:]
-    private var startTime: Double?
+    private var lastBuzz: [String: Double] = [:]
     private var yawStart: Double?
     /// Degrees of the scan done so far (read on the capture queue).
     private(set) var progressDegrees = 0.0
     private var lastTickDegrees = 0.0
-    private var announced = Set<Int>()
-
-    init() {
-        // play spoken cues even with the ring/silent switch on, mixed with other audio
-        try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers, .duckOthers])
-        try? AVAudioSession.sharedInstance().setActive(true)
-    }
+    private var loopsDone = 0
 
     func isInRange(_ d: Float) -> Bool { d.isFinite && d >= nearLimit && d <= farLimit }
 
     func begin() {
         active = true
-        startTime = nil
         yawStart = nil
         progressDegrees = 0
         lastTickDegrees = 0
-        announced = []
-        say("Recording. Move slowly around the head.", key: "start", every: 0)
+        loopsDone = 0
     }
 
     func finished() {
         active = false
-        say("Stopped.", key: "stop", every: 0)
     }
 
     /// Called for every depth frame (capture queue). `time` in seconds.
     func update(distance: Float, validFraction: Float, motion: MotionSample?, time: Double) {
         guard active else { return }
-        if startTime == nil { startTime = time }
-
-        // distance band
-        if !distance.isFinite || validFraction < 0.03 {
-            buzz(key: "lost", every: 1.5, time: time)
-            say("I can't see the head.", key: "lost-say", every: 4, time: time)
-        } else if distance < nearLimit {
-            say("Back", key: "near", every: 2, time: time)
-        } else if distance > farLimit {
-            say("Closer", key: "far", every: 2, time: time)
-        }
+        if !distance.isFinite || validFraction < 0.03 { buzz(key: "lost", every: 1.5, time: time) }
 
         guard let m = motion else { return }
         // Progress = net rotation about the vertical since the start, from the gyro projected
@@ -79,54 +52,21 @@ final class ScanGuide {
         // 360 degrees. Hand wobble back and forth cancels instead of adding up.
         if yawStart == nil { yawStart = m.yawDegrees }
         progressDegrees = abs(m.yawDegrees - (yawStart ?? m.yawDegrees))
-        if abs(m.yawRate) > maxDegreesPerSecond { say("Slower", key: "fast", every: 2.5, time: time) }
         if progressDegrees - lastTickDegrees >= 10 {
             lastTickDegrees = progressDegrees
-            haptic()
+            DispatchQueue.main.async { self.tick.impactOccurred() }
         }
-        announce(progress: progressDegrees / 360.0, time: time)
-    }
-
-    /// progress in turns (1.0 = one full loop)
-    private func announce(progress: Double, time: Double) {
-        let quarter = Int(progress * 4)   // 1, 2, 3 = quarter marks; 4 = loop done
-        guard quarter > 0, !announced.contains(quarter) else { return }
-        announced.insert(quarter)
-        let loop = (quarter - 1) / 4 + 1
-        switch quarter % 4 {
-        case 1: say("Quarter", key: "q\(quarter)", every: 0, time: time)
-        case 2: say("Halfway", key: "q\(quarter)", every: 0, time: time)
-        case 3: say("Three quarters", key: "q\(quarter)", every: 0, time: time)
-        default:
+        let loop = Int(progressDegrees / 360)
+        if loop > loopsDone {
+            loopsDone = loop
             DispatchQueue.main.async { self.warn.notificationOccurred(.success) }
-            if loop < loops {
-                say("Loop done. Now hold the phone higher, tilt it down at the top of the head, and go around again.",
-                    key: "loop\(loop)", every: 0, time: time)
-            } else {
-                say("All done. You can stop.", key: "done", every: 0, time: time)
-            }
-        }
-    }
-
-    private func say(_ text: String, key: String, every: Double, time: Double = CACurrentMediaTime()) {
-        if every > 0, let last = lastSaid[key], time - last < every { return }
-        lastSaid[key] = time
-        DispatchQueue.main.async {
-            if self.speech.isSpeaking, every > 0 { return }   // don't queue up nagging cues
-            let u = AVSpeechUtterance(string: text)
-            u.rate = 0.55
-            self.speech.speak(u)
         }
     }
 
     /// UIKit feedback generators must be driven from the main thread.
-    private func haptic() {
-        DispatchQueue.main.async { self.tick.impactOccurred() }
-    }
-
     private func buzz(key: String, every: Double, time: Double) {
-        if let last = lastSaid[key], time - last < every { return }
-        lastSaid[key] = time
+        if let last = lastBuzz[key], time - last < every { return }
+        lastBuzz[key] = time
         DispatchQueue.main.async { self.warn.notificationOccurred(.warning) }
     }
 }

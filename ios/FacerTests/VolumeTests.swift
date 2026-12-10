@@ -95,6 +95,45 @@ final class VolumeTests: XCTestCase {
         XCTAssertEqual(back.vertices[100], m.vertices[100])
     }
 
+    func testLiveViewMeshIsTheRawObservedSurface() throws {
+        // front-only scan: the live-view mesh is the seen front of the head, open behind, with no
+        // back of the truncation band and nothing filled in
+        let v = try FakeVolume(frontOnly: true)
+        let m = try XCTUnwrap(v.extractMesh(.livePreview))
+        let zs = m.vertices.map(\.z)
+        XCTAssertLessThan(zs.max()!, 0.1 - 0.02, "nothing beyond the observed depth (m)")
+        // on the head sphere's seen side the vertices sit on the true surface
+        var worst: Float = 0
+        for p in m.vertices where p.y > -0.06 { worst = max(worst, abs(simd_length(p - SIMD3(0, -0.10, 0)) - 0.09)) }
+        XCTAssertLessThan(worst * 1000, 1.0, "distance from the true head surface, mm")
+        // open: some edges belong to one triangle only
+        var count: [UInt64: Int] = [:]
+        for f in m.faces {
+            for (a, b) in [(f.x, f.y), (f.y, f.z), (f.z, f.x)] { count[UInt64(min(a, b)) << 32 | UInt64(max(a, b)), default: 0] += 1 }
+        }
+        XCTAssertGreaterThan(count.values.filter { $0 == 1 }.count, 0)
+        // fully observed: a closed surface wherever the volume saw it (the head and shoulders)
+        let full = try XCTUnwrap(try FakeVolume().extractMesh(.livePreview))
+        XCTAssertNotNil(full.normals)
+        XCTAssertGreaterThan(full.faces.count, 1000)
+    }
+
+    func testNewScansStartWithTheLiveViewSurface() throws {
+        XCTAssertTrue(MeshSettings.livePreview.preview)
+        XCTAssertFalse(MeshSettings().preview)
+        // settings saved before `preview` existed: as the default for new scans they mirror the
+        // live view; a stored model's own settings decode as built (statue finish)
+        let saved = try JSONEncoder().encode(MeshSettings())
+        var obj = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        obj["preview"] = nil
+        let old = try JSONSerialization.data(withJSONObject: obj)
+        XCTAssertEqual(MeshSettings.upgrading(old, defaults: .livePreview)?.preview, true)
+        XCTAssertEqual(try JSONDecoder().decode(MeshSettings.self, from: old).preview, false)
+        // picking a preset turns the finish back on
+        XCTAssertFalse(MeshSettings.livePreview.with(.natural).preview)
+        XCTAssertNil(MeshSettings.livePreview.preset)
+    }
+
     func testPresetsAreDistinctAndRecognised() {
         let base = MeshSettings()
         XCTAssertEqual(base.preset, .smooth)     // new scans: sculpted

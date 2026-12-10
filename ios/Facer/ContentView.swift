@@ -2,7 +2,7 @@
 // controls under it. Left: scans (the latest model's thumbnail). Centre: start / stop (the ring
 // fills as the scan goes round). Right: display style. Top right: how far to look.
 // While recording, the frame shows the model as it is being fused instead of the depth.
-// Distance and pace come from the voice and haptic cues, not text.
+// Pace comes from haptic ticks (ScanGuide), not text.
 
 import AVFoundation
 import SwiftUI

@@ -312,7 +312,7 @@ struct ModelView: View {
 /// Neck cut and smoothing, applied live (debounced) to the model behind the sheet.
 struct AdjustSheet: View {
     @ObservedObject var editor: ModelEditor
-    @State private var s = MeshSettings()
+    @State private var s = MeshSettings.livePreview
     @State private var loaded = false
 
     var body: some View {
@@ -323,6 +323,34 @@ struct AdjustSheet: View {
                     Spacer()
                     if editor.remeshing { ProgressView().controlSize(.small) }
                 }
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(isOn: $s.preview) {
+                        Text("Match live view").font(.subheadline.weight(.semibold))
+                    }
+                    .tint(.white)
+                    Text(s.preview
+                         ? "The model is the surface the live view showed: no filling, base or smoothing, and no detail pass. Open where the camera saw nothing, so not printable as is."
+                         : "Statue finish: unseen parts filled, a flat base, smoothing, and a detail pass after new scans.")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
+                if !s.preview { finishControls }
+                Button("Reset") { s = .livePreview }
+                    .font(.subheadline)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                Text("New scans start with these settings.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 20)
+        }
+        .onAppear { if !loaded { s = editor.settings; loaded = true } }
+        .onChange(of: s) { _, new in editor.apply(new) }
+    }
+
+    /// Base cut and the statue finish (hidden while the model matches the live view).
+    @ViewBuilder private var finishControls: some View {
                 VStack(alignment: .leading, spacing: 6) {
                     row("Base", value: String(format: "%.0f cm below crown", s.neckCutCM))
                     Slider(value: $s.neckCutCM, in: 15...44, step: 1).tint(.white)
@@ -360,19 +388,6 @@ struct AdjustSheet: View {
                 }
                 .font(.subheadline.weight(.semibold))
                 .tint(.white)
-                Button("Reset") { s = MeshSettings() }
-                    .font(.subheadline)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                Text("New scans start with these settings.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 20)
-        }
-        .onAppear { if !loaded { s = editor.settings; loaded = true } }
-        .onChange(of: s) { _, new in editor.apply(new) }
     }
 
     private func intBinding(_ k: WritableKeyPath<MeshSettings, Int>) -> Binding<Double> {

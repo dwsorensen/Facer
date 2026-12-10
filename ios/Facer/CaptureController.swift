@@ -140,7 +140,7 @@ final class CaptureController: NSObject, ObservableObject {
             return
         }
         session.beginConfiguration()
-        session.automaticallyConfiguresApplicationAudioSession = false  // we use audio for spoken cues
+        session.automaticallyConfiguresApplicationAudioSession = false  // no audio: leave other apps' audio alone
         session.sessionPreset = .vga640x480   // colour 640x480, matches the 640x480 depth grid
         do {
             let input = try AVCaptureDeviceInput(device: device)

@@ -118,7 +118,7 @@ final class LiveFusion {
             if skippedNow > 0 { NSLog("live fusion skipped %d frames (GPU behind)", skippedNow) }
             let r = Result { _ = try ModelBuilder.finish(eng, stats: stats, settings: settings, scan: scan) }
             // the live model is there: the viewer can open it while the detail pass runs
-            guard case .success = r, AppSettings.detailVoxelMM > 0 else { completion(r); return }
+            guard case .success = r, AppSettings.detailVoxelMM > 0, !settings.preview else { completion(r); return }
             PendingModels.refining.begin(scan)
             PendingModels.shared.end(scan)
             defer { PendingModels.refining.end(scan) }

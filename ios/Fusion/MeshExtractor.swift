@@ -53,20 +53,29 @@ struct MeshSettings: Codable, Equatable {
     /// flaps and fabric clutter, then a blur smooths the clothing into simple drapery. The head
     /// is untouched. 0 = off.
     var drapeMM = 4.0
+    /// Mesh exactly what the live view shows (extractPreviewMesh): the raw fused surface wherever
+    /// it was observed, with no fill of unseen space, no base cut, no smoothing, and no detail
+    /// pass after a scan. The other settings are kept but unused. Not closed, so not printable as
+    /// is. Off here (the statue finish); on in the settings new scans start with (AppSettings).
+    var preview = false
 
     init(neckCutCM: Double = 28.0, radiusMM: Double = 2.25, strength: Double = 0.0, polish: Int = 0,
-         fillSmooth: Int = 25, sculpt: Int = 20, thinMM: Double = 2.25, drapeMM: Double = 4.0) {
+         fillSmooth: Int = 25, sculpt: Int = 20, thinMM: Double = 2.25, drapeMM: Double = 4.0, preview: Bool = false) {
         (self.neckCutCM, self.radiusMM, self.strength, self.polish, self.fillSmooth, self.sculpt, self.thinMM, self.drapeMM) =
             (neckCutCM, radiusMM, strength, polish, fillSmooth, sculpt, thinMM, drapeMM)
+        self.preview = preview
     }
+
+    /// What new scans start with until the editor saves something else: the live view's surface.
+    static let livePreview = MeshSettings(preview: true)
 
     /// Settings saved by an older app, with the knobs it didn't have yet at today's defaults:
     /// for the settings new scans start with (AppSettings.mesh), where a knob the user never saw
     /// was not turned off by them. A stored model's own settings decode through init(from:)
     /// instead, with those knobs off, as the model was built.
-    static func upgrading(_ data: Data) -> MeshSettings? {
+    static func upgrading(_ data: Data, defaults base: MeshSettings = MeshSettings()) -> MeshSettings? {
         guard var stored = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let d = try? JSONEncoder().encode(MeshSettings()),
+              let d = try? JSONEncoder().encode(base),
               let defaults = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return nil }
         for (k, v) in defaults where stored[k] == nil { stored[k] = v }
         guard let merged = try? JSONSerialization.data(withJSONObject: stored) else { return nil }
@@ -84,6 +93,7 @@ struct MeshSettings: Codable, Equatable {
         sculpt = try c.decodeIfPresent(Int.self, forKey: .sculpt) ?? 0
         thinMM = try c.decodeIfPresent(Double.self, forKey: .thinMM) ?? 0
         drapeMM = try c.decodeIfPresent(Double.self, forKey: .drapeMM) ?? 0
+        preview = try c.decodeIfPresent(Bool.self, forKey: .preview) ?? false
     }
 
     enum Preset: String, CaseIterable, Identifiable {
@@ -92,9 +102,10 @@ struct MeshSettings: Codable, Equatable {
         var name: String { rawValue.capitalized }
     }
 
-    /// The smoothing part of a preset (the neck cut is kept).
+    /// The smoothing part of a preset (the neck cut is kept); picking one turns the finish on.
     func with(_ p: Preset) -> MeshSettings {
         var s = self
+        s.preview = false
         switch p {
         case .crisp: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt, s.drapeMM) = (2.25, 0.0, 0, 10, 0, 0)
         case .natural: (s.radiusMM, s.strength, s.polish, s.fillSmooth, s.sculpt, s.drapeMM) = (2.25, 0.0, 0, 15, 8, 2.5)
@@ -139,6 +150,7 @@ enum Closing {
 
 extension FusedVolume {
     func extractMesh(_ settings: MeshSettings = MeshSettings(), minWeight: Float = 0.5) -> FusedMesh? {
+        if settings.preview { return extractPreviewMesh(neckCutCM: settings.neckCutCM) }
         let nx = Int(dims.x), ny = Int(dims.y), nz = Int(dims.z)
         let nv = nx * ny * nz
         let T = tsdf.contents().bindMemory(to: Float.self, capacity: nv)
@@ -215,6 +227,40 @@ extension FusedVolume {
             : MeshOps.fieldNormals(F, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs,
                                    vertices: mesh.vertices, extracted: extracted, faceNormals: out.vertexNormals())
         lap("normals")
+        return out
+    }
+
+    /// The surface the live view ray-casts (FusionShaders raycast): the zero crossing of the raw
+    /// distance field, in every cell whose 8 corners were all observed (weight > 0). Requiring
+    /// all 8 drops the back of the truncation band (observed band next to never-seen space),
+    /// which the ray caster only shows when looking from where no camera was. No fill, cut or
+    /// smoothing; the mesh is open where the scan saw nothing. Shaded with the field's gradient,
+    /// as the live view is. `cutHeight` is where the statue finish would cut (for the print frame).
+    func extractPreviewMesh(neckCutCM: Double = MeshSettings().neckCutCM) -> FusedMesh? {
+        let nx = Int(dims.x), ny = Int(dims.y), nz = Int(dims.z)
+        let nv = nx * ny * nz
+        let T = tsdf.contents().bindMemory(to: Float.self, capacity: nv)
+        let W = weight.contents().bindMemory(to: Float.self, capacity: nv)
+        let vs = voxel
+        let upN = simd_normalize(up)
+        let mesh = MarchingCubes.extract(T, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs, observed: W)
+        guard !mesh.faces.isEmpty else { return nil }
+        let upF = SIMD3<Float>(upN)
+        var heights = mesh.vertices.map { Double(simd_dot($0, upF)) }
+        heights.sort()
+        let top = heights[min(Int(Double(heights.count - 1) * 0.999), heights.count - 1)]
+        let org = origin
+        let conf = mesh.vertices.map { p -> Float in
+            let g = (SIMD3<Double>(p) - org) / vs - 0.5
+            let i = min(max(Int(g.x.rounded(.toNearestOrEven)), 0), nx - 1)
+            let j = min(max(Int(g.y.rounded(.toNearestOrEven)), 0), ny - 1)
+            let k = min(max(Int(g.z.rounded(.toNearestOrEven)), 0), nz - 1)
+            return min(max(W[(i * ny + j) * nz + k] / 8, 0), 1)
+        }
+        var out = FusedMesh(vertices: mesh.vertices, faces: mesh.faces, confidence: conf,
+                            cutHeight: top - neckCutCM / 100, up: upN)
+        out.normals = MeshOps.fieldNormals(T, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs,
+                                           vertices: mesh.vertices, extracted: mesh.vertices, faceNormals: out.vertexNormals())
         return out
     }
 
@@ -579,8 +625,11 @@ enum MarchingCubes {
 
     /// Isosurface F = 0 of a field that is negative inside, with an implicit 1-voxel border of +1
     /// (so the result is closed). F is indexed (i * ny + j) * nz + k. Positions: world metres.
+    /// `observed` (same indexing): only cells whose 8 corners all have observed > 0 and lie inside
+    /// the grid are meshed; the result is then open where that stops.
     static func extract(_ F: UnsafePointer<Float>, nx: Int, ny: Int, nz: Int,
-                        origin: SIMD3<Double>, voxel: Double) -> (vertices: [SIMD3<Float>], faces: [SIMD3<UInt32>]) {
+                        origin: SIMD3<Double>, voxel: Double,
+                        observed: UnsafePointer<Float>? = nil) -> (vertices: [SIMD3<Float>], faces: [SIMD3<UInt32>]) {
         let Nx = nx + 2, Ny = ny + 2, Nz = nz + 2      // padded grid points
         @inline(__always) func f(_ i: Int, _ j: Int, _ k: Int) -> Float {
             if i == 0 || j == 0 || k == 0 || i == Nx - 1 || j == Ny - 1 || k == Nz - 1 { return 1 }
@@ -612,6 +661,16 @@ enum MarchingCubes {
                         if val < 0 { mask |= 1 << c }
                     }
                     if mask == 0 || mask == 255 { continue }
+                    if let Wo = observed {
+                        // padded index p -> grid index p - 1; the border is never observed
+                        if i == 0 || j == 0 || k == 0 || i >= Nx - 2 || j >= Ny - 2 || k >= Nz - 2 { continue }
+                        var seen = true
+                        for c in 0..<8 where Wo[((i - 1 + (c & 1)) * ny + (j - 1 + ((c >> 1) & 1))) * nz + (k - 1 + ((c >> 2) & 1))] <= 0 {
+                            seen = false
+                            break
+                        }
+                        if !seen { continue }
+                    }
                     @inline(__always) func neg(_ c: Int) -> Bool { (mask >> c) & 1 == 1 }
                     for e in 0..<12 { next[e] = -1; vid[e] = -1 }
                     var saddle = false

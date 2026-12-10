@@ -1,5 +1,25 @@
 # Handoff: Facer (formerly HeadScan) prototype
 
+## Update, Dec 9 2026: no spoken cues; finished model = live view
+
+* **Audio cues removed** (ScanGuide.swift): no speech, no audio session (music is no longer
+  ducked while scanning). Haptics stay: a tick every 10°, a warning buzz when depth is lost, a
+  success buzz per loop.
+* **"Match live view"** (MeshSettings.preview, on for new scans; Adjust › Match live view).
+  Daniel: the live preview looks great, the finished model terrible. The finished model is now
+  marching cubes on the raw live 1.5 mm field in every cell whose 8 corners were observed
+  (weight > 0), shaded with the field gradient like the preview: no prior fill, base cut,
+  smoothing or detail pass. On 080502 (`facerfuse --live-skip 2 --live-view --views`): 294 583
+  triangles, mesh 0.6 s (statue finish: 3.2 s), the face and shoulders as in the preview, open
+  where nothing was seen (the back of the head), so **not printable as is**. The phone's model of
+  080502 (detail pass, 1.108 mm, 34% of the surface filled) had a helmet-like fill at the back
+  and torn shoulders. Settings saved before `preview` existed start new scans with it on
+  (`upgrading(_, defaults: .livePreview)`); stored models decode with it off, as built; picking a
+  preset turns it off. Old models: Rebuild from All Frames to get the live-view mesh (re-meshing
+  their stored volume uses the detail-pass volume if they had one). No Python twin (mesh.py).
+* Next, for printing: close the live-view surface without inventing shape (e.g. only a flat
+  base and a minimal cap over unseen areas), then bring back the finish step by step.
+
 ## Update, Dec 8 2026 morning: gyro check (first phone scan with the detail pass)
 
 Daniel's scan 20261208-080502 (front and sides, then the phone over the head to see the crown):

@@ -44,8 +44,10 @@ enum AppSettings {
     /// The mesh settings new scans start with: whatever was last chosen in the editor.
     static var mesh: MeshSettings {
         get {
-            // knobs added since they were saved start at today's defaults, not off
-            guard let d = UserDefaults.standard.data(forKey: meshKey), let s = MeshSettings.upgrading(d) else { return MeshSettings() }
+            // knobs added since they were saved start at today's defaults, not off (so settings
+            // saved before `preview` existed now start with the live view's surface)
+            guard let d = UserDefaults.standard.data(forKey: meshKey),
+                  let s = MeshSettings.upgrading(d, defaults: .livePreview) else { return .livePreview }
             return s
         }
         set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: meshKey) }
@@ -206,12 +208,13 @@ enum ModelBuilder {
     /// The detail pass (DetailPass) on a finished coarse volume, then mesh and save. `frameIds`:
     /// the session frame of each of the engine's poses. Session frames the engine never saw
     /// (skipped while the GPU was behind) start from the nearest tracked one. Returns nil when
-    /// the detail pass is off; throws if it fails (the coarse model then stands).
+    /// the detail pass is off or the model mirrors the live view (settings.preview); throws if it
+    /// fails (the coarse model then stands).
     static func refine(_ eng: FusionEngine, frameIds: [Int], scan: URL, settings: MeshSettings, stats: Stats,
                        cancelled: @escaping () -> Bool = { false },
                        progress: @escaping (Int, Int) -> Void = { _, _ in }) throws -> (FusedMesh, ModelInfo, FusedVolume)? {
         let mm = AppSettings.detailVoxelMM
-        guard mm > 0, eng.poses.count == frameIds.count, !frameIds.isEmpty else { return nil }
+        guard mm > 0, !settings.preview, eng.poses.count == frameIds.count, !frameIds.isEmpty else { return nil }
         // the session is complete once session.json is written (SessionWriter.finish)
         let meta = scan.appendingPathComponent("session.json")
         for _ in 0..<600 where !FileManager.default.fileExists(atPath: meta.path) {

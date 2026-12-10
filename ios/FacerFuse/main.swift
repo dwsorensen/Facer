@@ -1,11 +1,12 @@
 // facerfuse: run the app's Metal fusion on the Mac, for checking it against python/scripts/reconstruct.py.
 //
 //   facerfuse SESSION_DIR OUT_DIR [--max-frames N] [--python] [--cut CM] [--preset NAME] [--preview] [--views]
-//             [--detail VOXEL_MM [--detail-passes N] [--detail-trunc MM]]
+//             [--detail VOXEL_MM [--detail-passes N] [--detail-trunc MM]] [--live-view]
 //
 // --python uses reconstruct.py's volume and mesh settings (for comparing numbers with Python);
 // without it, the app's (taller volume, 28 cm neck cut). --preview also writes the live-view
-// shading of the last frame as preview.png; --views renders the viewer's lighting from six sides
+// shading of the last frame as preview.png; --live-view meshes the raw surface the live view shows
+// (the app's default for new scans, MeshSettings.preview) instead of the statue finish; --views renders the viewer's lighting from six sides
 // (views.png) and a thumbnail (thumb.png), to check every side of the model reads.
 //
 // Writes poses.json (same keys as reconstruct.py), head.ply (world metres + confidence), head.stl
@@ -59,6 +60,7 @@ if let v = option("--fill").flatMap(Int.init) { settings.fillSmooth = v }
 if let v = option("--sculpt").flatMap(Int.init) { settings.sculpt = v }
 if let v = option("--thin").flatMap(Double.init) { settings.thinMM = v }
 if let v = option("--drape").flatMap(Double.init) { settings.drapeMM = v }
+if flag("--live-view") { settings.preview = true }                 // the app's "Match live view" mesh
 if let p = option("--preset") {
     guard let pr = MeshSettings.Preset(rawValue: p) else { fail("presets: " + MeshSettings.Preset.allCases.map(\.rawValue).joined(separator: ", ")) }
     settings = settings.with(pr)
