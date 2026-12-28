@@ -1,5 +1,31 @@
 # Handoff: Facer (formerly HeadScan) prototype
 
+## Update, Dec 28 2026: faster preview and scanning
+
+Daniel: the depth preview and the live model are unacceptably slow on the phone. Written on Linux:
+**not compiled, not yet timed on the Mac or the phone**.
+
+* **Build**: Run in Xcode makes a Debug build, which compiled the per-pixel Swift loops without
+  optimization and ran with Metal validation on. Debug now uses `-O`, whole-module; validation and
+  frame capture are off in the scheme (project.yml: run `xcodegen` again).
+* **Live view starved**: the model was drawn only when no frame was waiting, so a GPU slower than
+  15 frames/s could leave it frozen. Now at most 2 frames wait (the oldest is skipped), and it is
+  drawn at least about every 0.12 s.
+* **Depth preview**: drawn off the capture queue, every frame (30/s, was 15), row-wise loops,
+  same pixels (`testRendererMatchesReference`). Frames reach the screen through FrameFeed, so a new
+  picture no longer re-evaluates the whole ContentView.
+* **Fusion**: `integrate` walks only the visible part of each column and drops hidden voxels early;
+  `raycast` marches only inside the volume and reads one voxel per step in empty space; ICP sums use
+  SIMD-group adds on A14/M1 and later; the integration is not waited for; kernels compile once per run.
+* **Camera**: photos stay in the camera's YUV format (no BGRA conversion), the JPEG encoder yields to
+  the fusion, and the rate is fixed at 30 frames/s (photos can come out darker in a dim room).
+
+Checked by compiling the old and new kernels as C++ (21 synthetic frames, the app's 320 x 340 x 320
+volume): the volumes agree to 3e-7 (distance) and 2e-6 (weight); of 19.5k ray-cast pixels 0.5% moved by
+more than 1 mm. On that CPU: integrate 2.2x faster, raycast 4.8x. GPU ratios will differ.
+Python (`tsdf.py` has the same ray caster) on the `fast` synthetic scan, before -> after: drift max
+2.08 -> 2.05 mm, skin RMS 0.126 -> 0.134 mm, hair RMS 0.237 -> 0.227 mm, no frames lost.
+
 ## Update, Dec 9 2026: no spoken cues; finished model = live view
 
 * **Audio cues removed** (ScanGuide.swift): no speech, no audio session (music is no longer

@@ -36,6 +36,10 @@ targets:
       base:
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
+      configs:
+        Debug:                                           # Run in Xcode builds Debug: without this the per-pixel loops
+          SWIFT_OPTIMIZATION_LEVEL: "-O"                 # run many times slower on the phone. For stepping through
+          SWIFT_COMPILATION_MODE: wholemodule            # code in the debugger, set -Onone in Xcode for a while.
   FacerTests:
     type: bundle.unit-test
     platform: iOS
@@ -67,10 +71,17 @@ targets:
         SWIFT_VERSION: "5.0"
         PRODUCT_NAME: facerfuse
         CODE_SIGN_IDENTITY: "-"
+      configs:
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
 schemes:
   Facer:
     build:
       targets:
         Facer: all
+    run:
+      config: Debug
+      enableGPUValidationMode: false                     # Metal checks on every GPU call: also slow
+      enableGPUFrameCaptureMode: disabled
     test:
       targets: [FacerTests, FacerUITests]

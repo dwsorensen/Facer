@@ -53,7 +53,7 @@ struct DepthSnapshot {
         }
 
         var bgra: [UInt8]?
-        if let c = color {
+        if let c = color, CVPixelBufferGetPixelFormatType(c) == kCVPixelFormatType_32BGRA {
             CVPixelBufferLockBaseAddress(c, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(c, .readOnly) }
             let cw = CVPixelBufferGetWidth(c), ch = CVPixelBufferGetHeight(c)

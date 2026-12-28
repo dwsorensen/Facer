@@ -37,15 +37,12 @@ final class CaptureController: NSObject, ObservableObject {
     @Published var distance: Float?
     @Published var lastSessionURL: URL?
     @Published var lastSummary: ScanSummary?
-    @Published var depthImage: CGImage?
     @Published var cameraReady = false
     @Published private(set) var resolution = ScanResolution.selected
     @Published private(set) var colorSize = ""
     private var activeResolution = ScanResolution.selected // dataQueue
     private var reportedSize = false
     @Published var progressDegrees = 0.0
-    /// The model as it is being fused, seen from the phone (while recording).
-    @Published var liveImage: CGImage?
     @Published var liveTracking = true
     @Published var liveIntegrating = true
     /// Set when a recording stops: the scan whose model is being finished.
@@ -55,12 +52,16 @@ final class CaptureController: NSObject, ObservableObject {
     let motion = MotionRecorder()
     let guide = ScanGuide()
     let live = LiveFusion()
+    /// The depth view, and the model as it is being fused, seen from the phone (while recording).
+    let depthFeed = FrameFeed()
+    let modelFeed = FrameFeed()
 
     /// Keep every n-th synchronized frame (30 fps capture -> 15 fps on disk at n = 2).
     var keepEveryNth = 2
 
     private let sessionQueue = DispatchQueue(label: "headscan.session")
     private let dataQueue = DispatchQueue(label: "headscan.data", qos: .userInitiated)
+    private let previewQueue = DispatchQueue(label: "facer.preview", qos: .userInitiated)
     private let videoOutput = AVCaptureVideoDataOutput()
     private let depthOutput = AVCaptureDepthDataOutput()
     private var synchronizer: AVCaptureDataOutputSynchronizer?
@@ -78,6 +79,7 @@ final class CaptureController: NSObject, ObservableObject {
     private var rawCount = 0
     private var uiThrottle = 0
     private var depthViewOn = false
+    private var drawingDepth = false
     private var depthStyle = DepthStyle(rawValue: UserDefaults.standard.string(forKey: "depthStyle") ?? "") ?? .tide
     private var contour = ContourSettings.load()
     private var maxDepth = Float(AppSettings.maxDepth)
@@ -101,9 +103,9 @@ final class CaptureController: NSObject, ObservableObject {
         live.onFrame = { [weak self] f in
             DispatchQueue.main.async {
                 guard let self, self.isRecording else { return }
-                self.liveImage = f.image
-                self.liveTracking = f.tracking
-                self.liveIntegrating = f.integrating
+                self.modelFeed.show(f.image)
+                if self.liveTracking != f.tracking { self.liveTracking = f.tracking }
+                if self.liveIntegrating != f.integrating { self.liveIntegrating = f.integrating }
             }
         }
     }
@@ -145,7 +147,7 @@ final class CaptureController: NSObject, ObservableObject {
     func chooseResolution(_ mode: ScanResolution) {
         guard cameraReady, !isRecording, resolution != mode, let device else { return }
         cameraReady = false
-        depthImage = nil
+        depthFeed.show(nil)
         colorSize = ""
         status = "Changing resolution…"
         sessionQueue.async {
@@ -173,7 +175,9 @@ final class CaptureController: NSObject, ObservableObject {
         device.activeFormat = video
         device.activeDepthDataFormat = depth
         if video.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }) {
+            // A fixed 30 fps: left free, the camera slows down for exposure in a dim room, and depth with it.
             device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
         }
         device.unlockForConfiguration()
         dataQueue.sync { self.activeResolution = mode }
@@ -198,10 +202,14 @@ final class CaptureController: NSObject, ObservableObject {
 
             videoOutput.automaticallyConfiguresOutputBufferDimensions = false
             videoOutput.deliversPreviewSizedOutputBuffers = false
-            videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
             videoOutput.alwaysDiscardsLateVideoFrames = true
             guard session.canAddOutput(videoOutput) else { throw CaptureError.cannotAdd("video output") }
             session.addOutput(videoOutput)
+            // The camera's own format: converting every frame to BGRA costs 33 MB per frame at 4K, and only
+            // the JPEG encoder reads the photos.
+            let native = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            let format = videoOutput.availableVideoPixelFormatTypes.contains(native) ? native : kCVPixelFormatType_32BGRA
+            videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
 
             depthOutput.isFilteringEnabled = false
             depthOutput.alwaysDiscardsLateDepthData = true
@@ -289,7 +297,7 @@ final class CaptureController: NSObject, ObservableObject {
     func setDepthView(_ on: Bool) {
         dataQueue.async {
             self.depthViewOn = on
-            if !on { DispatchQueue.main.async { self.depthImage = nil } }
+            if !on { self.depthFeed.show(nil) }
         }
     }
 
@@ -339,7 +347,7 @@ final class CaptureController: NSObject, ObservableObject {
                     self.recording = true
                     self.guide.begin()
                     DispatchQueue.main.async {
-                        self.liveImage = nil
+                        self.modelFeed.show(nil)
                         self.liveTracking = true
                         self.liveIntegrating = mode == .claude
                         self.isRecording = true
@@ -421,17 +429,27 @@ extension CaptureController: AVCaptureDataOutputSynchronizerDelegate {
         }
 
         uiThrottle += 1
-        if depthViewOn, !recording, uiThrottle % 2 == 0 {
-            let img = DepthColormap.image(depth.depthDataMap, display: display, style: depthStyle, contour: contour,
-                                          maxDepth: maxDepth)
-            DispatchQueue.main.async { self.depthImage = img }
+        // Every frame, off the capture queue; one that arrives while the last is being drawn is not drawn.
+        if depthViewOn, !recording, !drawingDepth {
+            drawingDepth = true
+            let map = depth.depthDataMap
+            let (display, style, contour, maxDepth) = (self.display, depthStyle, self.contour, self.maxDepth)
+            previewQueue.async {
+                autoreleasepool {
+                    self.depthFeed.show(DepthColormap.image(map, display: display, style: style, contour: contour,
+                                                            maxDepth: maxDepth))
+                }
+                self.dataQueue.async { self.drawingDepth = false }
+            }
         }
         if uiThrottle % 5 == 0 {
             let d = stats.centerMedian
             let deg = guide.progressDegrees
             DispatchQueue.main.async {
-                self.distance = d.isFinite && d > 0 ? d : nil
-                self.progressDegrees = deg
+                // whole centimetres are all the screen uses; publish only what changed
+                let shown: Float? = d.isFinite && d > 0 ? (d * 100).rounded() / 100 : nil
+                if self.distance != shown { self.distance = shown }
+                if self.progressDegrees != deg { self.progressDegrees = deg }
             }
         }
 

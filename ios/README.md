@@ -185,7 +185,8 @@ cd python && .venv/bin/python scripts/reconstruct.py ~/Downloads/20261207-153000
 | `Facer/ScanGuide.swift` | spoken and haptic cues: distance band, pace ticks, speed warning, loop progress |
 | `Facer/ContentView.swift` | camera-style main screen: live depth view or live model (3:4), scans thumbnail / play-stop with progress ring / display; ••• exclude-beyond slider; display sheet with rendered swatches; pauses the camera while Scans or a model is open |
 | `Facer/DepthColormap.swift` | colour scales and contour themes (base, line and index-line colours by depth, or cycling by level for Miami), exclusion distance, rotated and mirrored like the preview |
-| `Facer/LiveFusion.swift` | real-time fusion while recording: engine prepared from the live calibration, frames queued to the GPU (skipped past a backlog of 3), ray-cast preview from the current pose, mesh + save on stop |
+| `Facer/LiveFusion.swift` | real-time fusion while recording: engine prepared from the live calibration, frames queued to the GPU (at most 2 wait, the oldest is skipped), ray-cast preview from the current pose, mesh + save on stop |
+| `Facer/FrameFeed.swift` | hands the depth view and the live model to the screen, latest frame wins, without redrawing the controls |
 | `Facer/ModelStore.swift` | `model/` folder (STL, PLY, info, volume, thumbnail), app-wide settings, live/remesh/rebuild builders, pending-model registry |
 | `Facer/Selfie3D.swift` | depth frame → triangle mesh, SceneKit turntable viewer, PLY export; also loads a frame from a saved scan |
 | `Facer/ModelView.swift` | model viewer and editor: waits for a live model or rebuilds, clay / color / character / coverage, Adjust sheet (base cut, smoothing presets and sliders, debounced re-mesh), STL share |

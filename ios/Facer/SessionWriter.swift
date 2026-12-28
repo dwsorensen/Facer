@@ -24,7 +24,8 @@ final class SessionWriter {
     private var writeError: Error?
     // Called on the fusion queue after finish has enqueued the manifest.
     func waitForWrites() throws { try io.sync { if let error = writeError { throw error } } }
-    private let ci = CIContext()
+    // Photos are encoded on the GPU too: let the live fusion go first.
+    private let ci = CIContext(options: [.priorityRequestLow: true, .cacheIntermediates: false])
     private let depthScale: Float = 1e-4   // metres per count
     private let orientation: OrientationHint?
     private let gravityAtStart: SIMD3<Double>?
@@ -191,13 +192,12 @@ final class SessionWriter {
         var out = [UInt16](repeating: 0, count: w * h)
         guard let base = CVPixelBufferGetBaseAddress(buf)?.assumingMemoryBound(to: Float32.self) else { return out }
         let inv = 1 / scale
-        for y in 0..<h {
-            let row = base + y * stride
-            for x in 0..<w {
-                let d = row[x]
-                if d.isFinite, d > 0 {
-                    let q = d * inv + 0.5
-                    out[y * w + x] = q < 65535 ? UInt16(q) : 0
+        out.withUnsafeMutableBufferPointer { o in
+            for y in 0..<h {
+                let row = base + y * stride
+                for x in 0..<w {
+                    let q = row[x] * inv + 0.5
+                    if q > 0.5, q < 65535 { o[y * w + x] = UInt16(q) }   // NaN and infinity fail this
                 }
             }
         }

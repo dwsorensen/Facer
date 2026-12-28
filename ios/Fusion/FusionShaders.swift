@@ -174,10 +174,37 @@ inline float robustAgreement(float field, float weight, float sample) {
     return mix(1.0f, 1.0f / (1.0f + residual * residual), stable);
 }
 
+// Narrow [lo, hi] to where a + b * i >= 0.
+inline void clip_range(float a, float b, thread float& lo, thread float& hi) {
+    if (fabs(b) < 1e-9f) { if (a < 0.0f) hi = -1.0f; return; }
+    float r = -a / b;
+    if (b > 0.0f) lo = max(lo, r); else hi = min(hi, r);
+}
+
+// One more look at empty space. An empty voxel stays exactly 1, so only its weight changes,
+// and once that is full there is nothing to write.
+inline void integrate_free(device float* tsdf, device float* wgt, uint idx, float wfree, float wmax, int mode) {
+    float W = wgt[idx], t = tsdf[idx];
+    if (t == 1.0f) {
+        if (W < wmax) wgt[idx] = min(W + wfree, wmax);
+        return;
+    }
+    float wt = wfree;
+    if (mode == 2) wt *= robustAgreement(t, W, 1.0f);
+    else if (mode) wt *= agreement(t, W, 1.0f);
+    tsdf[idx] = (t * W + wt) / (W + wt);
+    wgt[idx] = min(W + wt, wmax);
+}
+
+// Same result as tsdf.py _integrate, voxel for voxel. For speed it walks only the part of the
+// column the camera can see, drops voxels hidden behind the surface after one depth read, and
+// works out the incidence angle only within the truncation band.
 kernel void integrate(device float* tsdf [[buffer(0)]], device float* wgt [[buffer(1)]],
                       device const float* depth [[buffer(2)]], constant Intr& k [[buffer(3)]],
                       constant Pose& cw [[buffer(4)]], constant VolP& vp [[buffer(5)]],
-                      constant float4& fopt [[buffer(6)]], uint2 g [[thread_position_in_grid]]) {
+                      constant float4& fopt [[buffer(6)]], constant float& zfar [[buffer(7)]],
+                      uint2 g [[thread_position_in_grid]]) {
+    // zfar: no depth sample can touch a voxel beyond this camera z
     // fopt: subpixel (0/1), edge jump (m), angle weighting (0/1), z_ref (m); see tsdf.py _integrate
     int nx = vp.dims.x, ny = vp.dims.y, nz = vp.dims.z;
     bool subpix = fopt.x > 0.5f, anglew = fopt.z > 0.5f;
@@ -193,7 +220,22 @@ kernel void integrate(device float* tsdf [[buffer(0)]], device float* wgt [[buff
                          cw.r1.y * py + cw.r1.z * pz + cw.r1.w,
                          cw.r2.y * py + cw.r2.z * pz + cw.r2.w);
     float3 colx = float3(cw.r0.x, cw.r1.x, cw.r2.x);
-    for (int i = 0; i < nx; i++) {
+    // camera position of voxel i is c0 + dc * i; one pixel and one voxel of slack, the exact
+    // tests below decide
+    float3 c0 = base + colx * (o.x + 0.5f * vs), dc = colx * vs;
+    float lo = 0.0f, hi = float(nx - 1);
+    clip_range(c0.z - 0.049f, dc.z, lo, hi);
+    clip_range(zfar + 0.001f - c0.z, -dc.z, lo, hi);
+    clip_range(k.fx * c0.x + (k.cx + 2.5f) * c0.z, k.fx * dc.x + (k.cx + 2.5f) * dc.z, lo, hi);
+    clip_range(k.fy * c0.y + (k.cy + 2.5f) * c0.z, k.fy * dc.y + (k.cy + 2.5f) * dc.z, lo, hi);
+    float mu = float(k.w) + 0.5f - k.cx, mv = float(k.h) + 0.5f - k.cy;
+    clip_range(mu * c0.z - k.fx * c0.x, mu * dc.z - k.fx * dc.x, lo, hi);
+    clip_range(mv * c0.z - k.fy * c0.y, mv * dc.z - k.fy * dc.y, lo, hi);
+    if (hi < lo - 2.0f) return;
+    // start on a multiple of 16 so neighbouring threads stay in step (shared cache lines)
+    int i0 = max(0, int(min(lo, float(nx))) - 1) & ~15;
+    int i1 = min(nx, int(max(hi, -2.0f)) + 3);
+    for (int i = i0; i < i1; i++) {
         float px = o.x + (float(i) + 0.5f) * vs;
         float3 c = base + colx * px;
         if (c.z <= 0.05f) continue;
@@ -206,44 +248,30 @@ kernel void integrate(device float* tsdf [[buffer(0)]], device float* wgt [[buff
         if (d == 0.0f) continue;
         uint idx = (uint(i) * uint(ny) + uint(j)) * uint(nz) + uint(kk);
         if (d < 0.0f) {                       // free space out to -d
-            if (c.z < -d) {
-                float W = wgt[idx];
-                float wt = wfree;
-                if (vp.dims.w == 2) wt *= robustAgreement(tsdf[idx], W, 1.0f);
-                else if (vp.dims.w) wt *= agreement(tsdf[idx], W, 1.0f);
-                tsdf[idx] = (tsdf[idx] * W + wt) / (W + wt);
-                wgt[idx] = min(W + wt, wmax);
-            }
+            if (c.z < -d) integrate_free(tsdf, wgt, idx, wfree, wmax, vp.dims.w);
             continue;
         }
+        // Hidden: interpolating moves d by at most the edge jump, so sdf < -trunc for certain.
+        if (c.z > d + fopt.y + trunc) continue;
         float ax = (float(u) - k.cx) / k.fx, ay = (float(v) - k.cy) / k.fy;
-        float wfac = 1.0f;
+        float dzu = 0.0f, dzv = 0.0f;
+        bool slope = false;
         if (subpix || anglew) {
             int u0 = int(floor(uf)), v0 = int(floor(vf));
             if (u0 >= 0 && v0 >= 0 && u0 + 1 < k.w && v0 + 1 < k.h) {
                 float d00 = depth[v0 * k.w + u0], d10 = depth[v0 * k.w + u0 + 1];
                 float d01 = depth[(v0 + 1) * k.w + u0], d11 = depth[(v0 + 1) * k.w + u0 + 1];
-                float lo = min(min(d00, d10), min(d01, d11)), hi = max(max(d00, d10), max(d01, d11));
-                if (lo > 0.0f) {
-                    if (hi - lo > fopt.y) continue;   // depth edge: which surface this voxel sees is ambiguous
+                float dlo = min(min(d00, d10), min(d01, d11)), dhi = max(max(d00, d10), max(d01, d11));
+                if (dlo > 0.0f) {
+                    if (dhi - dlo > fopt.y) continue;   // depth edge: which surface this voxel sees is ambiguous
                     if (subpix) {
                         float fu = uf - float(u0), fv = vf - float(v0);
                         d = (d00 * (1 - fu) + d10 * fu) * (1 - fv) + (d01 * (1 - fu) + d11 * fu) * fv;
                         ax = (uf - k.cx) / k.fx; ay = (vf - k.cy) / k.fy;
                     }
-                    if (anglew) {
-                        float dzu = 0.5f * ((d10 - d00) + (d11 - d01)), dzv = 0.5f * ((d01 - d00) + (d11 - d10));
-                        float3 tu = float3(dzu * ax + d / k.fx, dzu * ay, dzu);
-                        float3 tv = float3(dzv * ax, dzv * ay + d / k.fy, dzv);
-                        float3 nn = cross(tu, tv);
-                        float ln = length(nn);
-                        if (ln > 0.0f) {
-                            float cosi = abs(dot(nn, float3(ax, ay, 1.0f))) / (ln * sqrt(ax * ax + ay * ay + 1.0f));
-                            wfac = max(cosi, 0.1f);
-                            if (vp.dims.w == 2) wfac *= max(0.15f, cosi);
-                        }
-                        wfac *= clamp((fopt.w / d) * (fopt.w / d), 0.25f, 2.0f);
-                    }
+                    slope = anglew;
+                    dzu = 0.5f * ((d10 - d00) + (d11 - d01));
+                    dzv = 0.5f * ((d01 - d00) + (d11 - d10));
                 }
             }
         }
@@ -251,8 +279,21 @@ kernel void integrate(device float* tsdf [[buffer(0)]], device float* wgt [[buff
         float sdf = (d - c.z) * lam;
         if (sdf < -trunc) continue;
         float val = sdf / trunc;
+        if (val > 1.0f) { integrate_free(tsdf, wgt, idx, wfree, wmax, vp.dims.w); continue; }
+        float wfac = 1.0f;
+        if (slope) {
+            float3 tu = float3(dzu * ax + d / k.fx, dzu * ay, dzu);
+            float3 tv = float3(dzv * ax, dzv * ay + d / k.fy, dzv);
+            float3 nn = cross(tu, tv);
+            float ln = length(nn);
+            if (ln > 0.0f) {
+                float cosi = abs(dot(nn, float3(ax, ay, 1.0f))) / (ln * lam);
+                wfac = max(cosi, 0.1f);
+                if (vp.dims.w == 2) wfac *= max(0.15f, cosi);
+            }
+            wfac *= clamp((fopt.w / d) * (fopt.w / d), 0.25f, 2.0f);
+        }
         float wt = wobs * wfac;
-        if (val > 1.0f) { val = 1.0f; wt = wfree; }
         float W = wgt[idx];
         if (vp.dims.w == 2) wt *= robustAgreement(tsdf[idx], W, val);
         else if (vp.dims.w) wt *= agreement(tsdf[idx], W, val);
@@ -281,6 +322,8 @@ inline float trilinear(device const float* vol, float3 gp, int3 dims) {
     return c0 * (1 - fz) + c1 * fz;
 }
 
+// Rays march only inside the volume (it reads as empty outside), and cross empty space on one
+// voxel read per step instead of the eight a trilinear sample takes.
 kernel void raycast(device const float* tsdf [[buffer(0)]], device const float* wgt [[buffer(1)]],
                     device float4* V [[buffer(2)]], device float4* N [[buffer(3)]],
                     constant Intr& k [[buffer(4)]], constant Pose& wc [[buffer(5)]],
@@ -297,11 +340,30 @@ kernel void raycast(device const float* tsdf [[buffer(0)]], device const float* 
     float ray_len = length(dir);
     float zz = zrange.x, prev_f = 1.0f, prev_z = zz;
     float4 outV = float4(0.0f), outN = float4(0.0f);
-    while (zz < zrange.y) {
+    // where the ray enters and leaves the volume, in voxel coordinates g0 + gd * z
+    float3 g0 = (t - o) / vs - 0.5f, gd = dir / vs;
+    gd = select(gd, float3(1e-6f), fabs(gd) < 1e-6f);
+    float3 za = -g0 / gd, zb = (float3(dims - 1) - g0) / gd;
+    float3 zn = min(za, zb), zx = max(za, zb);
+    float enter = max(max(zn.x, zn.y), zn.z), leave = min(min(zx.x, zx.y), zx.z) + 1e-4f;
+    float zend = enter < leave ? min(zrange.y, leave) : zz;
+    // whole empty-space steps up to the volume: the same sample points as without the shortcut
+    float big = trunc * 0.8f / ray_len;
+    if (enter > zz) { zz += floor((enter - zz) / big) * big; prev_z = zz; }
+    bool coarse = false;              // prev_f came from the nearest voxel only
+    while (zz < zend) {
         float3 gp = (t + dir * zz - o) / vs - 0.5f;
-        float f = trilinear(tsdf, gp, dims);
+        float f = 1.0f;
+        bool near = false;
+        if (gp.x >= 0.0f && gp.y >= 0.0f && gp.z >= 0.0f &&
+            gp.x < float(dims.x - 1) && gp.y < float(dims.y - 1) && gp.z < float(dims.z - 1)) {
+            int3 q = int3(gp + 0.5f);
+            near = vol_at(tsdf, q.x, q.y, q.z, dims.y, dims.z) < 1.0f;
+            if (near) f = trilinear(tsdf, gp, dims);
+        }
         if (f < 0.0f && prev_f > 0.0f) {
             if (trilinear(wgt, gp, dims) <= 0.0f) break;
+            if (coarse) prev_f = max(trilinear(tsdf, (t + dir * prev_z - o) / vs - 0.5f, dims), 1e-6f);
             float zs = prev_z - prev_f * (zz - prev_z) / (f - prev_f);
             float3 p = t + dir * zs;
             float3 q = (p - o) / vs - 0.5f;
@@ -315,6 +377,7 @@ kernel void raycast(device const float* tsdf [[buffer(0)]], device const float* 
         if (f < 0.0f) break;          // started behind a surface: no front-facing hit
         prev_f = f;
         prev_z = zz;
+        coarse = !near;
         zz += max(f * trunc * 0.8f, vs * 0.5f) / ray_len;
     }
     V[v * k.w + u] = outV;
@@ -326,15 +389,11 @@ kernel void raycast(device const float* tsdf [[buffer(0)]], device const float* 
 // (21 upper-triangle of J J^T, 6 of J r, sum r^2, count, weight, valid, weighted r^2). The CPU adds the partials in double.
 
 #define TG 128
-kernel void icp_accumulate(device const float4* Vc [[buffer(0)]], device const float4* Nc [[buffer(1)]],
-                           device const float4* Vm [[buffer(2)]], device const float4* Nm [[buffer(3)]],
-                           constant Pose& T [[buffer(4)]], constant Pose& model_cw [[buffer(5)]],
-                           constant Intr& k [[buffer(6)]], constant IcpP& ip [[buffer(7)]],
-                           device float* partial [[buffer(8)]],
-                           uint gid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
-                           uint tg [[threadgroup_position_in_grid]]) {
-    threadgroup float sh[32 * TG];
-    float vals[32];
+inline void icp_pixel(uint gid, device const float4* Vc, device const float4* Nc,
+                      device const float4* Vm, device const float4* Nm,
+                      constant Pose& T, constant Pose& model_cw,
+                      constant Intr& k, constant IcpP& ip,
+                      thread float* vals) {
     for (int c = 0; c < 32; c++) vals[c] = 0.0f;
     if (gid < uint(ip.n)) {
         float4 vc = Vc[gid], nc = Nc[gid];
@@ -384,6 +443,18 @@ kernel void icp_accumulate(device const float4* Vc [[buffer(0)]], device const f
             }
         }
     }
+}
+
+kernel void icp_accumulate(device const float4* Vc [[buffer(0)]], device const float4* Nc [[buffer(1)]],
+                           device const float4* Vm [[buffer(2)]], device const float4* Nm [[buffer(3)]],
+                           constant Pose& T [[buffer(4)]], constant Pose& model_cw [[buffer(5)]],
+                           constant Intr& k [[buffer(6)]], constant IcpP& ip [[buffer(7)]],
+                           device float* partial [[buffer(8)]],
+                           uint gid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
+                           uint tg [[threadgroup_position_in_grid]]) {
+    threadgroup float sh[32 * TG];
+    float vals[32];
+    icp_pixel(gid, Vc, Nc, Vm, Nm, T, model_cw, k, ip, vals);
     for (int c = 0; c < 32; c++) sh[c * TG + lid] = vals[c];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = TG / 2; s > 0; s >>= 1) {
@@ -391,6 +462,31 @@ kernel void icp_accumulate(device const float4* Vc [[buffer(0)]], device const f
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (lid == 0) for (int c = 0; c < 32; c++) partial[tg * 32 + c] = sh[c * TG];
+}
+
+// The same sums with the GPU's own SIMD-group adder, one barrier instead of eight. Needs an
+// Apple7 GPU (A14 / M1) or later; FusionEngine falls back to icp_accumulate elsewhere.
+kernel void icp_accumulate_simd(device const float4* Vc [[buffer(0)]], device const float4* Nc [[buffer(1)]],
+                                device const float4* Vm [[buffer(2)]], device const float4* Nm [[buffer(3)]],
+                                constant Pose& T [[buffer(4)]], constant Pose& model_cw [[buffer(5)]],
+                                constant Intr& k [[buffer(6)]], constant IcpP& ip [[buffer(7)]],
+                                device float* partial [[buffer(8)]],
+                                uint gid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
+                                uint tg [[threadgroup_position_in_grid]],
+                                uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+    threadgroup float sh[32 * 32];
+    float vals[32];
+    icp_pixel(gid, Vc, Nc, Vm, Nm, T, model_cw, k, ip, vals);
+    for (int c = 0; c < 32; c++) {
+        float s = simd_sum(vals[c]);
+        if (simd_is_first()) sh[sg * 32 + c] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) for (int c = 0; c < 32; c++) {
+        float s = 0.0f;
+        for (uint q = 0; q < nsg; q++) s += sh[q * 32 + c];
+        partial[tg * 32 + c] = s;
+    }
 }
 
 // ---------------------------------------------------------------- closed field (mesh.closed_field)
