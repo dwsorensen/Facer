@@ -212,9 +212,7 @@ struct ContentView: View {
         return Color.black
             .aspectRatio(3.0 / 4, contentMode: .fit)
             .overlay {
-                if let img = capture.isRecording ? capture.liveImage ?? capture.depthImage : capture.depthImage {
-                    Image(decorative: img, scale: 1).resizable().scaledToFit()
-                } else {
+                FeedImage(depth: capture.depthFeed, model: capture.modelFeed, recording: capture.isRecording) {
                     VStack(spacing: 18) {
                         ContourMark().frame(width: 68, height: 68)
                         Text(capture.status).font(.subheadline).foregroundStyle(.secondary)

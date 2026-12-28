@@ -4,8 +4,9 @@
 // straight away, so the model is ready about as soon as the scan is.
 //
 // Threads: push() is called on the capture data queue, everything else runs on one serial
-// fusion queue. If the GPU falls more than `maxBacklog` frames behind, frames are skipped for
-// the live model (the saved session still has every frame; Regenerate Model uses them all).
+// fusion queue. If the GPU falls behind, at most `maxBacklog` frames wait and the oldest is skipped,
+// so the live model works on what the camera sees now (the saved session still has every frame;
+// Regenerate Model uses them all).
 // Save this exact volume once. Only an explicit edit or regeneration can replace it.
 
 import AVFoundation
@@ -23,11 +24,14 @@ final class LiveFusion {
     /// Called on the fusion queue with each new view of the model.
     var onOrbit: ((Double) -> Void)?
     var onFrame: ((Frame) -> Void)?
-    var maxBacklog = 3
+    var maxBacklog = 2
+    /// When frames are waiting, still draw the model this often (seconds).
+    var maxDrawInterval = 0.12
 
     private let queue = DispatchQueue(label: "facer.fusion", qos: .userInitiated)
     private let lock = NSLock()
-    private var backlog = 0          // lock
+    private final class Job { var skip = false }
+    private var waiting: [Job] = []  // lock; frames not started yet, oldest first
     private var skipped = 0          // lock
     // fusion queue only
     private var engine: FusionEngine?
@@ -39,6 +43,7 @@ final class LiveFusion {
     private var startTime = Date()
     private var frameIDs = [Int]()
     private var lastFrame: Int?
+    private var lastDraw = 0.0
 
     /// Build the engine (shaders, ~280 MB of volume) for this calibration ahead of the first
     /// recording. Cheap to call again: it only rebuilds if the calibration changed.
@@ -85,16 +90,21 @@ final class LiveFusion {
     /// One depth frame (DepthFloat32, sensor orientation) with gravity in camera axes; `frame`:
     /// its index in the saved session; `gyro`: its attitude in camera axes (FusionEngine.add).
     func push(_ map: CVPixelBuffer, frame: Int, gravityCamera: SIMD3<Double>?, gyro: GyroSample?, time: Double, display: DepthDisplay) {
-        let ok = lock.withLock { () -> Bool in
-            if backlog >= maxBacklog { skipped += 1; return false }
-            backlog += 1
-            return true
-        }
-        guard ok else { return }
         let depth = LiveFusion.copy(map)
+        let job = Job()
+        lock.withLock {
+            waiting.append(job)
+            if waiting.count > maxBacklog {
+                waiting.removeFirst().skip = true
+                skipped += 1
+            }
+        }
         queue.async {
-            defer { self.lock.withLock { self.backlog -= 1 } }
-            guard let eng = self.engine else { return }
+            let skip = self.lock.withLock { () -> Bool in
+                self.waiting.removeAll { $0 === job }
+                return job.skip
+            }
+            guard !skip, let eng = self.engine else { return }
             var tracking = true
             if !self.started {
                 // waits for a frame with something in it
@@ -107,9 +117,11 @@ final class LiveFusion {
             if let degrees = eng.orbitDegrees { self.onOrbit?(degrees) }
             self.frameIDs.append(frame)
             self.lastFrame = frame
-            // draw only when caught up: the view can lag, the fusion shouldn't
-            let behind = self.lock.withLock { self.backlog > 1 }
-            guard !behind, let onFrame = self.onFrame else { return }
+            // Fusion comes first, but a GPU that never quite catches up must not freeze the view.
+            let behind = self.lock.withLock { !self.waiting.isEmpty }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard !behind || now - self.lastDraw >= self.maxDrawInterval, let onFrame = self.onFrame else { return }
+            self.lastDraw = now
             let (w, h) = eng.previewSize
             let img = DepthColormap.oriented(eng.renderPreview(pose: eng.currentPose), w: w, h: h, display: display)
             onFrame(Frame(image: img, tracking: self.lostRun < 3, integrating: eng.orbitDegrees == nil || eng.infos.last?.fused == true))

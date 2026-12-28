@@ -206,33 +206,15 @@ enum DepthColormap {
         }
     }
 
-    static func render(_ raw: UnsafePointer<Float>, w: Int, h: Int, stride: Int, display: DepthDisplay,
-                       style: DepthStyle, contour: ContourSettings, maxDepth: Float) -> CGImage? {
-        let pal = style.palette
-        let far = max(maxDepth, near + 0.1)
-        @inline(__always) func valid(_ d: Float) -> Bool { d.isFinite && d > 0 && d <= maxDepth }
-        // contours: copy the depth (dense rows) and smooth it, so the lines are not just noise
-        var work: [Float] = []
-        let contours = pal.minor != nil
-        if contours {
-            work = [Float](repeating: 0, count: w * h)
-            for y in 0..<h { for x in 0..<w { let d = raw[y * stride + x]; work[y * w + x] = valid(d) ? d : 0 } }
-            if contour.smoothPx > 0 { smooth(&work, w: w, h: h, radius: min(contour.smoothPx, 12)) }
-        }
-        let angle = ((display.angle % 360) + 360) % 360
-        let swap = angle == 90 || angle == 270
-        let W = swap ? h : w, H = swap ? w : h
-        var out = [UInt32](repeating: pal.background, count: W * H)
-        let scale = 255 / (far - near)
-        let base = pal.base, minor = pal.minor ?? base, major = pal.major ?? base
-        let cycle = pal.cycle
-        let inv = Float(1000 / max(contour.stepMM, 0.2))
-        @inline(__always) func level(_ d: Float) -> Int { Int(d * inv) }
-        for y in 0..<h {
-            let row = raw + y * stride
-            for x in 0..<w {
-                let d = row[x]
-                guard valid(d) else { continue }
+    /// Where raw pixel (x, y) lands in the drawn image: index start + x * dx + y * dy.
+    private struct Layout {
+        let width, height, start, dx, dy: Int
+
+        init(w: Int, h: Int, display: DepthDisplay) {
+            let angle = ((display.angle % 360) + 360) % 360
+            let swap = angle == 90 || angle == 270
+            let W = swap ? h : w, H = swap ? w : h
+            func index(_ x: Int, _ y: Int) -> Int {
                 var X: Int, Y: Int
                 switch angle {
                 case 90: X = h - 1 - y; Y = x
@@ -241,57 +223,112 @@ enum DepthColormap {
                 default: X = x; Y = y
                 }
                 if display.mirrored { X = W - 1 - X }
-                let k = Int(max(0, min(255, (far - d) * scale)))   // near -> 255 (hot end), far -> 0
-                var c = base[k]
-                if contours {
-                    // a line where this pixel and its right or lower neighbour are on different
-                    // levels (not across silhouettes)
-                    let ds = work[y * w + x]
-                    if ds > 0 {
-                        let l = level(ds)
-                        @inline(__always) func check(_ dn: Float) {
-                            guard dn > 0, abs(dn - ds) < edgeJump else { return }
-                            let n = level(dn)
-                            guard n != l else { return }
-                            let m = max(n, l)
-                            if let cyc = cycle {
-                                let i = ((m % 16) + 16) % 16
-                                c = m % 5 == 0 ? cyc.major[i] : cyc.minor[i]
-                            } else {
-                                c = m % 5 == 0 ? major[k] : minor[k]
-                            }
-                        }
-                        if x + 1 < w { check(work[y * w + x + 1]) }
-                        if y + 1 < h { check(work[(y + 1) * w + x]) }
+                return Y * W + X
+            }
+            width = W; height = H
+            start = index(0, 0); dx = index(1, 0) - start; dy = index(0, 1) - start
+        }
+    }
+
+    static func render(_ raw: UnsafePointer<Float>, w: Int, h: Int, stride: Int, display: DepthDisplay,
+                       style: DepthStyle, contour: ContourSettings, maxDepth: Float) -> CGImage? {
+        guard w > 0, h > 0 else { return nil }
+        let pal = style.palette
+        let far = max(maxDepth, near + 0.1)
+        let contours = pal.minor != nil
+        let layout = Layout(w: w, h: h, display: display)
+        let scale = 255 / (far - near)
+        var out = [UInt32](repeating: pal.background, count: w * h)
+        // plain colour first; NaN and infinity fail the comparisons
+        out.withUnsafeMutableBufferPointer { o in
+            pal.base.withUnsafeBufferPointer { base in
+                for y in 0..<h {
+                    let row = raw + y * stride
+                    var i = layout.start + y * layout.dy
+                    for x in 0..<w {
+                        let d = row[x]
+                        if d > 0 && d <= maxDepth { o[i] = base[shade(d, far, scale)] }
+                        i += layout.dx
                     }
                 }
-                out[Y * W + X] = c
             }
         }
-        let data = out.withUnsafeBytes { Data($0) }
-        return makeImage(data, W, H)
+        if contours {
+            // copy the depth (dense rows) and smooth it, so the lines are not just noise
+            var work = [Float](repeating: 0, count: w * h)
+            work.withUnsafeMutableBufferPointer { o in
+                for y in 0..<h {
+                    let src = raw + y * stride, dst = o.baseAddress! + y * w
+                    for x in 0..<w { let d = src[x]; dst[x] = d > 0 && d <= maxDepth ? d : 0 }
+                }
+            }
+            if contour.smoothPx > 0 { smooth(&work, w: w, h: h, radius: min(contour.smoothPx, 12)) }
+            drawLines(&out, work, raw, w: w, h: h, stride: stride, layout: layout, palette: pal,
+                      far: far, scale: scale, inv: Float(1000 / max(contour.stepMM, 0.2)), maxDepth: maxDepth)
+        }
+        return makeImage(out.withUnsafeBytes { Data($0) }, layout.width, layout.height)
+    }
+
+    /// Palette index: near -> 255 (hot end), far -> 0.
+    @inline(__always) private static func shade(_ d: Float, _ far: Float, _ scale: Float) -> Int {
+        Int(max(0, min(255, (far - d) * scale)))
+    }
+
+    /// A line where a pixel and its right or lower neighbour are on different levels (not across
+    /// silhouettes).
+    private static func drawLines(_ out: inout [UInt32], _ work: [Float], _ raw: UnsafePointer<Float>, w: Int, h: Int,
+                                  stride: Int, layout: Layout, palette pal: Palette, far: Float, scale: Float,
+                                  inv: Float, maxDepth: Float) {
+        var level = [Int32](repeating: 0, count: w * h)
+        level.withUnsafeMutableBufferPointer { l in
+            work.withUnsafeBufferPointer { s in for i in 0..<(w * h) { l[i] = Int32(s[i] * inv) } }
+        }
+        let minor = pal.minor ?? pal.base, major = pal.major ?? pal.base, cycle = pal.cycle
+        out.withUnsafeMutableBufferPointer { o in
+            work.withUnsafeBufferPointer { s in
+                level.withUnsafeBufferPointer { l in
+                    for y in 0..<h {
+                        let lower = y + 1 < h
+                        for x in 0..<w {
+                            let p = y * w + x, here = l[p]
+                            // the lower neighbour decides when both cross
+                            var m: Int32 = -1
+                            if lower, l[p + w] != here, s[p] > 0, s[p + w] > 0, abs(s[p + w] - s[p]) < edgeJump {
+                                m = max(l[p + w], here)
+                            } else if x + 1 < w, l[p + 1] != here, s[p] > 0, s[p + 1] > 0, abs(s[p + 1] - s[p]) < edgeJump {
+                                m = max(l[p + 1], here)
+                            }
+                            guard m >= 0 else { continue }
+                            let index = Int(m), strong = index % 5 == 0
+                            let c: UInt32
+                            if let cycle {
+                                c = strong ? cycle.major[index % 16] : cycle.minor[index % 16]
+                            } else {
+                                let k = shade(raw[y * stride + x], far, scale)
+                                c = strong ? major[k] : minor[k]
+                            }
+                            o[layout.start + x * layout.dx + y * layout.dy] = c
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// RGBA pixels in the raw buffer's orientation, drawn like the camera preview (live model view).
     static func oriented(_ px: [UInt32], w: Int, h: Int, display: DepthDisplay) -> CGImage? {
-        let angle = ((display.angle % 360) + 360) % 360
-        let swap = angle == 90 || angle == 270
-        let W = swap ? h : w, H = swap ? w : h
-        var out = [UInt32](repeating: 0xFF00_0000, count: W * H)
-        for y in 0..<h {
-            for x in 0..<w {
-                var X: Int, Y: Int
-                switch angle {
-                case 90: X = h - 1 - y; Y = x
-                case 180: X = w - 1 - x; Y = h - 1 - y
-                case 270: X = y; Y = w - 1 - x
-                default: X = x; Y = y
+        guard w > 0, h > 0, px.count >= w * h else { return nil }
+        let layout = Layout(w: w, h: h, display: display)
+        var out = [UInt32](repeating: 0xFF00_0000, count: w * h)
+        out.withUnsafeMutableBufferPointer { o in
+            px.withUnsafeBufferPointer { p in
+                for y in 0..<h {
+                    var i = layout.start + y * layout.dy
+                    for x in 0..<w { o[i] = p[y * w + x]; i += layout.dx }
                 }
-                if display.mirrored { X = W - 1 - X }
-                out[Y * W + X] = px[y * w + x]
             }
         }
-        return makeImage(out.withUnsafeBytes { Data($0) }, W, H)
+        return makeImage(out.withUnsafeBytes { Data($0) }, layout.width, layout.height)
     }
 
     /// A small synthetic "face" (a dome with a nose) for the settings swatches, metres.
@@ -313,28 +350,40 @@ enum DepthColormap {
 
     /// Edge-preserving box blur (rows, then columns): averages valid neighbours within
     /// `edgeJump` of the centre pixel, so the face is smoothed but not blended into the background.
+    /// Works on whole rows, one tap at a time, so the compiler can vectorize the inner loops.
     static func smooth(_ d: inout [Float], w: Int, h: Int, radius r: Int) {
+        guard r > 0, w > 0, h > 0 else { return }
         var tmp = d
-        for pass in 0..<2 {
-            let src = pass == 0 ? d : tmp
-            var dst = src
-            src.withUnsafeBufferPointer { s in
-                for y in 0..<h {
-                    for x in 0..<w {
-                        let c = s[y * w + x]
-                        guard c > 0 else { continue }
-                        var sum: Float = 0, n: Float = 0
-                        for t in -r...r {
-                            let (xx, yy) = pass == 0 ? (x + t, y) : (x, y + t)
-                            guard xx >= 0, xx < w, yy >= 0, yy < h else { continue }
-                            let v = s[yy * w + xx]
-                            if v > 0 && abs(v - c) < edgeJump { sum += v; n += 1 }
-                        }
-                        dst[y * w + x] = sum / n
-                    }
+        d.withUnsafeMutableBufferPointer { a in
+            tmp.withUnsafeMutableBufferPointer { b in
+                let first = a.baseAddress!, second = b.baseAddress!
+                blur(UnsafePointer(first), second, w: w, h: h, radius: r, rows: true)
+                blur(UnsafePointer(second), first, w: w, h: h, radius: r, rows: false)
+            }
+        }
+    }
+
+    private static func blur(_ src: UnsafePointer<Float>, _ dst: UnsafeMutablePointer<Float>,
+                             w: Int, h: Int, radius r: Int, rows: Bool) {
+        let edge = edgeJump
+        let sum = UnsafeMutablePointer<Float>.allocate(capacity: w), n = UnsafeMutablePointer<Float>.allocate(capacity: w)
+        defer { sum.deallocate(); n.deallocate() }
+        for y in 0..<h {
+            let centre = src + y * w, out = dst + y * w
+            sum.initialize(repeating: 0, count: w)
+            n.initialize(repeating: 0, count: w)
+            for t in -r...r {
+                if !rows && (y + t < 0 || y + t >= h) { continue }
+                let from = rows ? max(0, -t) : 0, to = rows ? min(w, w - t) : w
+                guard from < to else { continue }
+                let c = centre + from, v = centre + from + (rows ? t : t * w), s = sum + from, k = n + from
+                for x in 0..<(to - from) {
+                    let ok: Float = v[x] > 0 ? (abs(v[x] - c[x]) < edge ? 1 : 0) : 0
+                    s[x] += ok * v[x]
+                    k[x] += ok
                 }
             }
-            if pass == 0 { tmp = dst } else { d = dst }
+            for x in 0..<w { out[x] = centre[x] > 0 ? sum[x] / n[x] : centre[x] }
         }
     }
 

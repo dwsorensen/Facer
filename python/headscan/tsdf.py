@@ -179,7 +179,10 @@ def _trilinear(vol, gx, gy, gz):
 def _raycast(tsdf, weight, origin, vs, R, t, fx, fy, cx, cy, w, h, trunc, z_near, z_far):
     V = np.zeros((h, w, 3), np.float32)
     N = np.zeros((h, w, 3), np.float32)
+    """Rays march only inside the volume (it reads as empty outside), and cross empty space on
+    one voxel read per step instead of the eight a trilinear sample takes."""
     nx, ny, nz = tsdf.shape
+    dims = (nx, ny, nz)
     for v in prange(h):
         for u in range(w):
             dcx = (u - cx) / fx
@@ -191,15 +194,43 @@ def _raycast(tsdf, weight, origin, vs, R, t, fx, fy, cx, cy, w, h, trunc, z_near
             ray_len = np.sqrt(dx * dx + dy * dy + dz * dz)
             zz = z_near
             prev_f = 1.0
+            # where the ray enters and leaves the volume
+            enter = -1e30
+            leave = 1e30
+            for a, da in ((0, dx), (1, dy), (2, dz)):
+                g0 = (t[a] - origin[a]) / vs - 0.5
+                gd = da / vs
+                if abs(gd) < 1e-6:
+                    gd = 1e-6
+                za = -g0 / gd
+                zb = (dims[a] - 1 - g0) / gd
+                enter = max(enter, min(za, zb))
+                leave = min(leave, max(za, zb))
+            leave += 1e-4
+            z_end = min(z_far, leave) if enter < leave else zz
+            # whole empty-space steps up to the volume: the same sample points as without it
+            big = trunc * 0.8 / ray_len
+            if enter > zz:
+                zz += np.floor((enter - zz) / big) * big
             prev_z = zz
-            while zz < z_far:
+            coarse = False  # prev_f came from the nearest voxel only
+            while zz < z_end:
                 gx = (t[0] + dx * zz - origin[0]) / vs - 0.5
                 gy = (t[1] + dy * zz - origin[1]) / vs - 0.5
                 gz = (t[2] + dz * zz - origin[2]) / vs - 0.5
-                f = _trilinear(tsdf, gx, gy, gz)
+                f = 1.0
+                near = False
+                if gx >= 0 and gy >= 0 and gz >= 0 and gx < nx - 1 and gy < ny - 1 and gz < nz - 1:
+                    near = tsdf[int(gx + 0.5), int(gy + 0.5), int(gz + 0.5)] < 1.0
+                    if near:
+                        f = _trilinear(tsdf, gx, gy, gz)
                 if f < 0.0 and prev_f > 0.0:
                     if _trilinear(weight, gx, gy, gz) <= 0.0:
                         break
+                    if coarse:
+                        prev_f = max(_trilinear(tsdf, (t[0] + dx * prev_z - origin[0]) / vs - 0.5,
+                                                (t[1] + dy * prev_z - origin[1]) / vs - 0.5,
+                                                (t[2] + dz * prev_z - origin[2]) / vs - 0.5), 1e-6)
                     zs = prev_z - prev_f * (zz - prev_z) / (f - prev_f)
                     px = t[0] + dx * zs
                     py = t[1] + dy * zs
@@ -223,6 +254,7 @@ def _raycast(tsdf, weight, origin, vs, R, t, fx, fy, cx, cy, w, h, trunc, z_near
                     break
                 prev_f = f
                 prev_z = zz
+                coarse = not near
                 # step: far from surface take big steps, near it small ones (in z units)
                 step = max(f * trunc * 0.8, vs * 0.5) / ray_len
                 zz += step

@@ -91,18 +91,55 @@ func poseGPU(_ T: simd_double4x4) -> PoseGPU {
     return PoseGPU(r0: row(0), r1: row(1), r2: row(2))
 }
 
+/// The compiled kernels, once per GPU. Compiling the source takes far longer than a frame, and the
+/// camera screen builds a new engine every time it comes back from a model.
+private final class FusionPipelines {
+    static let shared = FusionPipelines()
+    private let lock = NSLock()
+    private var compiled: [ObjectIdentifier: [String: MTLComputePipelineState]] = [:]   // each pipeline retains its device
+
+    func get(_ dev: MTLDevice) throws -> [String: MTLComputePipelineState] {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = ObjectIdentifier(dev as AnyObject)
+        if let done = compiled[key] { return done }
+        let lib: MTLLibrary
+        do { lib = try dev.makeLibrary(source: FusionShaders.source, options: nil) } catch { throw FusionError.shader("\(error)") }
+        var pso: [String: MTLComputePipelineState] = [:]
+        for name in ["undistort", "edge_mask", "invalidate", "bilateral", "downsample", "vertex_normal",
+                     "integrate", "raycast", "icp_accumulate", "clear_volume", "shade"] {
+            guard let f = lib.makeFunction(name: name) else { throw FusionError.shader("missing \(name)") }
+            pso[name] = try dev.makeComputePipelineState(function: f)
+        }
+        // SIMD-group sums where the GPU has them; the plain reduction stays as the fallback
+        if dev.supportsFamily(.apple7), let f = lib.makeFunction(name: "icp_accumulate_simd"),
+           let p = try? dev.makeComputePipelineState(function: f),
+           p.maxTotalThreadsPerThreadgroup >= 128, p.threadExecutionWidth >= 4 {
+            pso["icp_accumulate_simd"] = p
+        }
+        compiled[key] = pso
+        return pso
+    }
+}
+
 final class FusionEngine {
     private(set) var params: FusionParams
     let intr: FusionIntrinsics
     let device: MTLDevice
     private let queue: MTLCommandQueue
-    private var pso: [String: MTLComputePipelineState] = [:]
+    private let pso: [String: MTLComputePipelineState]
+    private let icpKernel: MTLComputePipelineState
+    /// Work committed without waiting for it (the last integration).
+    private var inFlight: MTLCommandBuffer?
 
     // volume
     let dims: SIMD3<Int32>
     private(set) var origin = SIMD3<Double>(0, 0, 0)
-    let tsdf: MTLBuffer
-    let weight: MTLBuffer
+    private let tsdfBuf: MTLBuffer
+    private let weightBuf: MTLBuffer
+    /// The volume, for reading from outside: waits for an integration still on the GPU.
+    var tsdf: MTLBuffer { settle(); return tsdfBuf }
+    var weight: MTLBuffer { settle(); return weightBuf }
 
     // per-frame image buffers
     private let rawBuf, undistBuf, trackBuf, fuseBuf, smoothBuf: MTLBuffer
@@ -139,13 +176,10 @@ final class FusionEngine {
         self.queue = q
         self.params = params
         self.intr = intrinsics
-        let lib: MTLLibrary
-        do { lib = try dev.makeLibrary(source: FusionShaders.source, options: nil) } catch { throw FusionError.shader("\(error)") }
-        for name in ["undistort", "edge_mask", "invalidate", "bilateral", "downsample", "vertex_normal",
-                     "integrate", "raycast", "icp_accumulate", "clear_volume", "shade"] {
-            guard let f = lib.makeFunction(name: name) else { throw FusionError.shader("missing \(name)") }
-            pso[name] = try dev.makeComputePipelineState(function: f)
-        }
+        let kernels = try FusionPipelines.shared.get(dev)
+        guard let icp = kernels["icp_accumulate_simd"] ?? kernels["icp_accumulate"] else { throw FusionError.shader("missing icp_accumulate") }
+        self.pso = kernels
+        self.icpKernel = icp
 
         let n = (params.volumeSize / params.voxel).rounded(.toNearestOrAwayFromZero)
         dims = SIMD3(Int32(n.x), Int32(n.y), Int32(n.z))
@@ -156,8 +190,8 @@ final class FusionEngine {
             else { throw FusionError.message("Insufficient GPU memory for this reconstruction grid.") }
             return buffer
         }
-        tsdf = try buf(nv * 4)
-        weight = try buf(nv * 4)
+        tsdfBuf = try buf(nv * 4)
+        weightBuf = try buf(nv * 4)
         let np = intrinsics.width * intrinsics.height
         rawBuf = try buf(np * 4); undistBuf = try buf(np * 4); trackBuf = try buf(np * 4); fuseBuf = try buf(np * 4); smoothBuf = try buf(np * 4)
         edgeBuf = try buf(np)
@@ -184,9 +218,9 @@ final class FusionEngine {
     /// Empty volume, no frames (on the GPU: 2 x 95 MB would take a while on the CPU).
     func reset() {
         var n = UInt32(Int(dims.x) * Int(dims.y) * Int(dims.z))
-        run { cb in
-            encode(cb, "clear_volume", (Int(n), 1, 1)) { e in
-                e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1)
+        run { enc in
+            encode(enc, "clear_volume", (Int(n), 1, 1)) { e in
+                e.setBuffer(tsdfBuf, offset: 0, index: 0); e.setBuffer(weightBuf, offset: 0, index: 1)
                 e.setBytes(&n, length: 4, index: 2)
             }
         }
@@ -219,18 +253,18 @@ final class FusionEngine {
         let k = levelIntr[0]
         let t = FusionMath.translation(T)
         var cam = SIMD4<Float>(Float(t.x), Float(t.y), Float(t.z), 0)
-        run { cb in
-            encode(cb, "raycast", (k.width, k.height, 1)) { e in
-                e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1)
+        run { enc in
+            encode(enc, "raycast", (k.width, k.height, 1)) { e in
+                e.setBuffer(tsdfBuf, offset: 0, index: 0); e.setBuffer(weightBuf, offset: 0, index: 1)
                 e.setBuffer(previewV, offset: 0, index: 2); e.setBuffer(previewN, offset: 0, index: 3)
                 e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 4)
                 e.setBytes(&wc, length: MemoryLayout<PoseGPU>.size, index: 5)
                 e.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 6)
                 e.setBytes(&z, length: 8, index: 7)
             }
-            encode(cb, "shade", (k.width, k.height, 1)) { e in
+            encode(enc, "shade", (k.width, k.height, 1)) { e in
                 e.setBuffer(previewV, offset: 0, index: 0); e.setBuffer(previewN, offset: 0, index: 1)
-                e.setBuffer(weight, offset: 0, index: 2); e.setBuffer(previewRGBA, offset: 0, index: 3)
+                e.setBuffer(weightBuf, offset: 0, index: 2); e.setBuffer(previewRGBA, offset: 0, index: 3)
                 e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 4)
                 e.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 5)
                 e.setBytes(&cam, length: 16, index: 6)
@@ -248,8 +282,7 @@ final class FusionEngine {
 
     // MARK: - dispatch helpers
 
-    private func encode(_ cb: MTLCommandBuffer, _ name: String, _ size: (Int, Int, Int), _ setup: (MTLComputeCommandEncoder) -> Void) {
-        let enc = cb.makeComputeCommandEncoder()!
+    private func encode(_ enc: MTLComputeCommandEncoder, _ name: String, _ size: (Int, Int, Int), _ setup: (MTLComputeCommandEncoder) -> Void) {
         let p = pso[name]!
         enc.setComputePipelineState(p)
         setup(enc)
@@ -257,35 +290,51 @@ final class FusionEngine {
         let th = max(1, min(p.maxTotalThreadsPerThreadgroup / tw, size.1 > 1 ? 8 : 1))
         enc.dispatchThreads(MTLSize(width: size.0, height: size.1, depth: size.2),
                             threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
-        enc.endEncoding()
     }
 
-    private func run(_ body: (MTLCommandBuffer) -> Void) {
+    /// Encode, commit and wait. All dispatches share one serial encoder, so each sees the
+    /// results of the ones before it.
+    private func run(_ body: (MTLComputeCommandEncoder) -> Void) {
+        submit(body)
+        settle()
+    }
+
+    /// Encode and commit without waiting. Later work on this queue that touches the same buffers
+    /// runs after it; the CPU must settle() before reading its results, or before writing a
+    /// buffer it reads.
+    private func submit(_ body: (MTLComputeCommandEncoder) -> Void) {
         let cb = queue.makeCommandBuffer()!
-        body(cb)
+        let enc = cb.makeComputeCommandEncoder()!
+        body(enc)
+        enc.endEncoding()
         cb.commit()
-        cb.waitUntilCompleted()
+        inFlight = cb
+    }
+
+    private func settle() {
+        inFlight?.waitUntilCompleted()
+        inFlight = nil
     }
 
     // MARK: - per-frame stages
 
     /// Raw depth (metres, distorted) -> trackBuf (cleaned) and fuseBuf (with free space).
-    private func encodePrepare(_ cb: MTLCommandBuffer, raw: [Float]) {
+    private func encodePrepare(_ enc: MTLComputeCommandEncoder, raw: [Float]) {
         raw.withUnsafeBytes { rawBuf.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         let w = intr.width, h = intr.height
         var n = Int32(w * h)
         var size = SIMD2<Int32>(Int32(w), Int32(h))
         var prep = PrepGPU(zmin: Float(params.zMin), zmax: Float(params.zMax), relJump: Float(params.edgeRelJump),
                            radius: Int32(params.edgeRadius))
-        encode(cb, "undistort", (w * h, 1, 1)) { e in
+        encode(enc, "undistort", (w * h, 1, 1)) { e in
             e.setBuffer(rawBuf, offset: 0, index: 0); e.setBuffer(remapBuf, offset: 0, index: 1)
             e.setBuffer(undistBuf, offset: 0, index: 2); e.setBytes(&n, length: 4, index: 3)
         }
-        encode(cb, "edge_mask", (w, h, 1)) { e in
+        encode(enc, "edge_mask", (w, h, 1)) { e in
             e.setBuffer(undistBuf, offset: 0, index: 0); e.setBuffer(edgeBuf, offset: 0, index: 1)
             e.setBytes(&prep, length: MemoryLayout<PrepGPU>.size, index: 2); e.setBytes(&size, length: 8, index: 3)
         }
-        encode(cb, "invalidate", (w, h, 1)) { e in
+        encode(enc, "invalidate", (w, h, 1)) { e in
             e.setBuffer(undistBuf, offset: 0, index: 0); e.setBuffer(edgeBuf, offset: 0, index: 1)
             e.setBuffer(trackBuf, offset: 0, index: 2); e.setBuffer(fuseBuf, offset: 0, index: 3)
             e.setBytes(&prep, length: MemoryLayout<PrepGPU>.size, index: 4); e.setBytes(&size, length: 8, index: 5)
@@ -293,10 +342,10 @@ final class FusionEngine {
     }
 
     /// trackBuf -> bilateral -> 1/2, 1/4, 1/8 depth + vertex/normal maps (pipeline.pyramid).
-    private func encodePyramid(_ cb: MTLCommandBuffer) {
+    private func encodePyramid(_ enc: MTLComputeCommandEncoder) {
         var size = SIMD2<Int32>(Int32(intr.width), Int32(intr.height))
         var jump: Float = 0.01
-        encode(cb, "bilateral", (intr.width, intr.height, 1)) { e in
+        encode(enc, "bilateral", (intr.width, intr.height, 1)) { e in
             e.setBuffer(trackBuf, offset: 0, index: 0); e.setBuffer(smoothBuf, offset: 0, index: 1)
             e.setBytes(&size, length: 8, index: 2)
         }
@@ -307,12 +356,12 @@ final class FusionEngine {
             var inSize = srcSize
             let dst = levelDepth[l]
             let s0 = src
-            encode(cb, "downsample", (k.width, k.height, 1)) { e in
+            encode(enc, "downsample", (k.width, k.height, 1)) { e in
                 e.setBuffer(s0, offset: 0, index: 0); e.setBuffer(dst, offset: 0, index: 1)
                 e.setBytes(&inSize, length: 8, index: 2); e.setBytes(&jump, length: 4, index: 3)
             }
             var kg = k.gpu
-            encode(cb, "vertex_normal", (k.width, k.height, 1)) { e in
+            encode(enc, "vertex_normal", (k.width, k.height, 1)) { e in
                 e.setBuffer(dst, offset: 0, index: 0); e.setBuffer(levelV[l], offset: 0, index: 1)
                 e.setBuffer(levelN[l], offset: 0, index: 2); e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 3)
                 e.setBytes(&jump, length: 4, index: 4)
@@ -322,14 +371,14 @@ final class FusionEngine {
         }
     }
 
-    private func encodeRaycast(_ cb: MTLCommandBuffer, pose T: simd_double4x4) {
+    private func encodeRaycast(_ enc: MTLComputeCommandEncoder, pose T: simd_double4x4) {
         var wc = poseGPU(T)
         var vp = volGPU
         var z = SIMD2<Float>(Float(params.zMin), Float(params.zMax))
         for l in 0..<levelIntr.count {
             var kg = levelIntr[l].gpu
-            encode(cb, "raycast", (levelIntr[l].width, levelIntr[l].height, 1)) { e in
-                e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1)
+            encode(enc, "raycast", (levelIntr[l].width, levelIntr[l].height, 1)) { e in
+                e.setBuffer(tsdfBuf, offset: 0, index: 0); e.setBuffer(weightBuf, offset: 0, index: 1)
                 e.setBuffer(modelV[l], offset: 0, index: 2); e.setBuffer(modelN[l], offset: 0, index: 3)
                 e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 4)
                 e.setBytes(&wc, length: MemoryLayout<PoseGPU>.size, index: 5)
@@ -341,19 +390,21 @@ final class FusionEngine {
 
     private var sawBack = false
 
-    private func encodeIntegrate(_ cb: MTLCommandBuffer, pose T: simd_double4x4, revisiting: Bool = false) {
+    private func encodeIntegrate(_ enc: MTLComputeCommandEncoder, pose T: simd_double4x4, revisiting: Bool = false) {
         var cw = poseGPU(T.inverse)
         var vp = volGPU
         vp.dims.w = params.trackingMode == .gpt ? 2 : (revisiting ? 1 : 0)
         var kg = intr.gpu
-        encode(cb, "integrate", (Int(dims.z), Int(dims.y), 1)) { e in
-            e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1)
+        encode(enc, "integrate", (Int(dims.z), Int(dims.y), 1)) { e in
+            e.setBuffer(tsdfBuf, offset: 0, index: 0); e.setBuffer(weightBuf, offset: 0, index: 1)
             e.setBuffer(fuseBuf, offset: 0, index: 2)
             e.setBytes(&kg, length: MemoryLayout<IntrGPU>.size, index: 3)
             e.setBytes(&cw, length: MemoryLayout<PoseGPU>.size, index: 4)
             e.setBytes(&vp, length: MemoryLayout<VolGPU>.size, index: 5)
             var fo = SIMD4<Float>(params.subpixel ? 1 : 0, Float(params.edgeJump), params.angleWeight ? 1 : 0, Float(params.zRef))
             e.setBytes(&fo, length: 16, index: 6)
+            var zfar = Float(params.zMax + params.trunc)
+            e.setBytes(&zfar, length: 4, index: 7)
         }
     }
 
@@ -366,9 +417,8 @@ final class FusionEngine {
         var ip = IcpGPU(distThr: Float(distThr), cosThr: Float(params.cosThr), huber: Float(params.huber), n: Int32(n),
                         pivot: SIMD4(Float(trackPivot.x), Float(trackPivot.y), Float(trackPivot.z), 0),
                         roi: SIMD4(Float(roi.x), Float(roi.y), Float(roi.z), Float(roi.w)))
-        run { cb in
-            let e = cb.makeComputeCommandEncoder()!
-            e.setComputePipelineState(pso["icp_accumulate"]!)
+        run { e in
+            e.setComputePipelineState(icpKernel)
             e.setBuffer(levelV[l], offset: 0, index: 0); e.setBuffer(levelN[l], offset: 0, index: 1)
             e.setBuffer(modelV[l], offset: 0, index: 2); e.setBuffer(modelN[l], offset: 0, index: 3)
             e.setBytes(&t, length: MemoryLayout<PoseGPU>.size, index: 4)
@@ -378,11 +428,12 @@ final class FusionEngine {
             e.setBuffer(partialBuf, offset: 0, index: 8)
             e.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            e.endEncoding()
         }
         let p = partialBuf.contents().bindMemory(to: Float.self, capacity: groups * 32)
         var acc = [Double](repeating: 0, count: 32)
-        for g in 0..<groups { for c in 0..<32 { acc[c] += Double(p[g * 32 + c]) } }
+        acc.withUnsafeMutableBufferPointer { a in
+            for g in 0..<groups { for c in 0..<32 { a[c] += Double(p[g * 32 + c]) } }
+        }
         return acc
     }
 
@@ -391,7 +442,7 @@ final class FusionEngine {
     /// Start a reconstruction from the first frame: world frame from gravity, volume placement.
     func begin(depth raw: [Float], gravityCamera g: SIMD3<Double>?, gyro: GyroSample? = nil, time: Double? = nil) throws {
         reset()
-        run { cb in encodePrepare(cb, raw: raw) }
+        run { enc in encodePrepare(enc, raw: raw) }
         let T0 = FusionMath.gravityAlignedFrame(g ?? SIMD3(0, 1, 0))
         let R = simd_double3x3(columns: (SIMD3(T0[0][0], T0[0][1], T0[0][2]), SIMD3(T0[1][0], T0[1][1], T0[1][2]),
                                          SIMD3(T0[2][0], T0[2][1], T0[2][2])))
@@ -415,7 +466,7 @@ final class FusionEngine {
         origin = center - half
         pivot = SIMD3(c.x, top - 0.10, c.z)
         up = SIMD3(0, 1, 0)
-        run { cb in encodeIntegrate(cb, pose: T0) }
+        run { enc in encodeIntegrate(enc, pose: T0) }
         poses = [T0]
         infos = [FrameInfo(ok: true, pairs: 0, rmsMetres: 0, fused: true)]
         if params.trackingMode == .gpt {
@@ -484,10 +535,10 @@ final class FusionEngine {
     /// points within `radius` of the head centre `centre`, starting from `pose`. Nothing is fused.
     func realign(depth raw: [Float], pose: simd_double4x4, centre: SIMD3<Double>, radius: Double,
                  distThr: [Double] = [0.02, 0.012, 0.008]) -> (simd_double4x4, FrameInfo) {
-        run { cb in
-            encodePrepare(cb, raw: raw)
-            encodePyramid(cb)
-            encodeRaycast(cb, pose: pose)
+        run { enc in
+            encodePrepare(enc, raw: raw)
+            encodePyramid(enc)
+            encodeRaycast(enc, pose: pose)
         }
         trackPivot = centre
         roi = SIMD4(centre.x, centre.y, centre.z, radius)
@@ -515,9 +566,9 @@ final class FusionEngine {
 
     /// Fuse a frame at a known pose (no tracking).
     func fuse(depth raw: [Float], pose: simd_double4x4) {
-        run { cb in
-            encodePrepare(cb, raw: raw)
-            encodeIntegrate(cb, pose: pose)
+        run { enc in
+            encodePrepare(enc, raw: raw)
+            encodeIntegrate(enc, pose: pose)
         }
         poses.append(pose)
         infos.append(FrameInfo(ok: true, pairs: 0, rmsMetres: 0))
@@ -533,10 +584,10 @@ final class FusionEngine {
             return trackOrbit(raw, gap: gap, gyro: gyro, time: time ?? gyro?.t)
         }
         let tPred = velocity * tPrev
-        run { cb in
-            encodePrepare(cb, raw: raw)
-            encodePyramid(cb)
-            encodeRaycast(cb, pose: tPrev)
+        run { enc in
+            encodePrepare(enc, raw: raw)
+            encodePyramid(enc)
+            encodeRaycast(enc, pose: tPrev)
         }
         trackPivot = pivot
         roi = .zero
@@ -559,7 +610,7 @@ final class FusionEngine {
                 // During the initial sweep, keep averaging away sensor noise.
                 let facing = simd_dot(poses[0].columns.2, T.columns.2)
                 if facing < -0.5 { sawBack = true }
-                run { cb in encodeIntegrate(cb, pose: T, revisiting: sawBack && facing > 0) }
+                submit { enc in encodeIntegrate(enc, pose: T, revisiting: sawBack && facing > 0) }
             }
             velocity = T * tPrev.inverse
         }
@@ -575,10 +626,10 @@ final class FusionEngine {
         trackPivot = pivot
         roi = SIMD4(pivot.x, pivot.y, pivot.z, -0.135)
         defer { roi = .zero }
-        run { cb in
-            encodePrepare(cb, raw: raw)
-            encodePyramid(cb)
-            encodeRaycast(cb, pose: seed.pose)
+        run { enc in
+            encodePrepare(enc, raw: raw)
+            encodePyramid(enc)
+            encodeRaycast(enc, pose: seed.pose)
         }
         func align(_ start: simd_double4x4, inertial: Bool, retry: Bool) -> (simd_double4x4, FrameInfo) {
             var (pose, fit) = icp(from: start, modelPose: start, distThr: params.distThr, inertial: inertial)
@@ -608,7 +659,7 @@ final class FusionEngine {
             // Require another good frame before writing a recovered viewpoint.
             info.fused = !info.recovered && info.rmsMetres <= params.maxFuseRms &&
                 info.overlap > 0.20 && (info.lever > 0.003 || seed.inertial)
-            if info.fused { run { encodeIntegrate($0, pose: pose) } }
+            if info.fused { submit { encodeIntegrate($0, pose: pose) } }
             gyroGate.accept(FusionMath.rotation(pose), gyro)
             orbit.accept(.init(pose: pose, gyro: gyro, time: time, index: frameIndex), pivot: pivot, info: info)
             tPrev = pose
