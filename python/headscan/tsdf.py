@@ -28,12 +28,12 @@ class TSDFVolume:
         self.weight = np.zeros(self.dims, np.float32)
 
     def integrate(self, depth, intr, T_wc, weight=1.0, free_weight=0.5, subpix=True, edge_jump=0.01,
-                  angle_weight=True, z_ref=0.35):
+                  angle_weight=True, z_ref=0.35, revisiting=False):
         T_cw = np.linalg.inv(T_wc)
         _integrate(self.tsdf, self.weight, self.origin, self.voxel, T_cw[:3, :3].copy(), T_cw[:3, 3].copy(),
                    intr.fx, intr.fy, intr.cx, intr.cy, depth.astype(np.float32), self.trunc,
                    float(weight), float(free_weight), self.max_weight,
-                   bool(subpix), float(edge_jump), bool(angle_weight), float(z_ref))
+                   bool(subpix), float(edge_jump), bool(angle_weight), float(z_ref), bool(revisiting))
 
     def raycast(self, intr, T_wc, z_near=0.1, z_far=1.0):
         """World-frame vertex and normal maps seen from pose T_wc (zeros where no surface)."""
@@ -46,9 +46,19 @@ class TSDFVolume:
         return self.origin + (idx + 0.5) * self.voxel
 
 
+@njit(inline="always")
+def _agreement(field, weight, sample):
+    """Match FusionShaders.agreement for repeat observations of a stable surface."""
+    a = min(max((weight - 20.0) / 24.0, 0.0), 1.0)
+    b = min(max((abs(field) - 0.55) / 0.4, 0.0), 1.0)
+    stable = a * a * (3 - 2 * a) * (1 - b * b * (3 - 2 * b))
+    residual = (sample - field) / 0.22
+    return 1 - stable + stable / (1 + residual * residual)
+
+
 @njit(parallel=True, cache=True, fastmath=True)
 def _integrate(tsdf, weight, origin, vs, R, t, fx, fy, cx, cy, depth, trunc, w_obs, w_free, w_max,
-               subpix, edge_jump, angle_w, z_ref):
+               subpix, edge_jump, angle_w, z_ref, revisiting):
     """subpix: bilinear depth between the 4 pixels around the projection when they agree within
     edge_jump (else nearest pixel; on a depth edge, i.e. valid pixels disagreeing, the surface
     update is skipped). angle_w: weight each surface sample by cos(incidence) (estimated
@@ -83,8 +93,9 @@ def _integrate(tsdf, weight, origin, vs, R, t, fx, fy, cx, cy, depth, trunc, w_o
                 if d < 0.0:  # free space out to -d
                     if z < -d:
                         W = weight[i, j, k]
-                        tsdf[i, j, k] = (tsdf[i, j, k] * W + w_free) / (W + w_free)
-                        weight[i, j, k] = min(W + w_free, w_max)
+                        wt = w_free * (_agreement(tsdf[i, j, k], W, 1.0) if revisiting else 1.0)
+                        tsdf[i, j, k] = (tsdf[i, j, k] * W + wt) / (W + wt)
+                        weight[i, j, k] = min(W + wt, w_max)
                     continue
                 ax = (u - cx) / fx
                 ay = (v - cy) / fy
@@ -137,6 +148,8 @@ def _integrate(tsdf, weight, origin, vs, R, t, fx, fy, cx, cy, depth, trunc, w_o
                     val = 1.0
                     wt = w_free
                 W = weight[i, j, k]
+                if revisiting:
+                    wt *= _agreement(tsdf[i, j, k], W, val)
                 tsdf[i, j, k] = (tsdf[i, j, k] * W + val * wt) / (W + wt)
                 weight[i, j, k] = min(W + wt, w_max)
 

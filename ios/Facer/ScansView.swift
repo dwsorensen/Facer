@@ -1,219 +1,5 @@
-// The saved scans, as a grid of model thumbnails. Tap one to open its 3D model (or build it);
-// touch and hold to share the model as an STL, share the raw scan as a .zip (AirDrop to the Mac:
-// python3 scripts/reconstruct.py ~/Downloads/<name>.zip), or delete.
-
 import SwiftUI
-import UIKit
-
-struct ScanInfo: Identifiable, Hashable {
-    var id: URL { url }
-    var url: URL
-    var name: String
-    var frames: Int
-    var seconds: Double
-    var bytes: Int64
-    var finished: Bool          // session.json written (an interrupted scan has none)
-    var hasModel = false
-
-    /// "Dec 7 at 8:44 PM" from the folder name yyyyMMdd-HHmmss.
-    static func title(_ name: String) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyyMMdd-HHmmss"
-        guard let d = f.date(from: name) else { return name }
-        return d.formatted(.dateTime.month(.abbreviated).day().hour().minute())
-    }
-
-    static func scansFolder() -> URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Scans")
-    }
-
-    static func loadAll() -> [ScanInfo] {
-        let fm = FileManager.default
-        guard let dirs = try? fm.contentsOfDirectory(at: scansFolder(), includingPropertiesForKeys: [.isDirectoryKey]) else { return [] }
-        return dirs.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            .map(load)
-            .sorted { $0.name > $1.name }
-    }
-
-    static func load(_ url: URL) -> ScanInfo {
-        var info = ScanInfo(url: url, name: url.lastPathComponent, frames: 0, seconds: 0, bytes: 0, finished: false)
-        info.hasModel = ModelStore.exists(url)
-        if let data = try? Data(contentsOf: url.appendingPathComponent("session.json")),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            info.finished = true
-            if let frames = obj["frames"] as? [[String: Any]] {
-                info.frames = frames.count
-                if let t0 = frames.first?["t"] as? Double, let t1 = frames.last?["t"] as? Double { info.seconds = t1 - t0 }
-            }
-        }
-        if let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) {
-            for case let f as URL in e {
-                info.bytes += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            }
-        }
-        return info
-    }
-
-    /// Zip the folder (the system does it: NSFileCoordinator's .forUploading) into tmp.
-    func zipped() throws -> URL {
-        var result: Result<URL, Error> = .failure(CocoaError(.fileWriteUnknown))
-        var coordError: NSError?
-        NSFileCoordinator().coordinate(readingItemAt: url, options: .forUploading, error: &coordError) { zipURL in
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(name).zip")
-            try? FileManager.default.removeItem(at: dest)
-            do {
-                try FileManager.default.copyItem(at: zipURL, to: dest)
-                result = .success(dest)
-            } catch {
-                result = .failure(error)
-            }
-        }
-        if let coordError { throw coordError }
-        return try result.get()
-    }
-}
-
-extension ScanInfo {
-    /// The newest scan's thumbnail, for the main screen's scans button.
-    static func latestThumbnail() -> UIImage? {
-        guard let newest = loadAll().first(where: { ModelStore.exists($0.url) }) else { return nil }
-        ModelStore.ensureThumbnail(newest.url)
-        return UIImage(contentsOfFile: ModelStore.thumb(newest.url).path)
-    }
-}
-
-struct ScansView: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var scans: [ScanInfo] = []
-    @State private var loading = true
-    @State private var sharing: ShareItem?
-    @State private var zipping: URL?
-    @State private var toDelete: ScanInfo?
-    @State private var error: String?
-    @State private var viewing: SelfieItem?
-    @State private var model: ModelItem?
-
-    private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                if scans.isEmpty && !loading {
-                    ContentUnavailableView("No Scans", systemImage: "cube.transparent",
-                                           description: Text("Scans you record appear here."))
-                        .padding(.top, 80)
-                }
-                LazyVGrid(columns: columns, spacing: 18) {
-                    ForEach(scans) { s in card(s).id("\(s.id)-\(thumbsVersion)") }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-            }
-            .navigationTitle("Scans")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() }.fontWeight(.semibold) } }
-            .overlay { if loading { ProgressView() } }
-            .confirmationDialog("Delete this scan?", isPresented: Binding(
-                get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }), titleVisibility: .visible) {
-                Button("Delete Scan", role: .destructive) { if let s = toDelete { delete(s) } }
-            } message: {
-                Text("The scan and its model are removed from this iPhone.")
-            }
-            .alert("Something Went Wrong", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-                Button("OK") {}
-            } message: { Text(error ?? "") }
-            .sheet(item: $sharing) { item in ActivityView(items: [item.url]) }
-            .fullScreenCover(item: $viewing) { item in SelfieView(snapshot: item.snapshot, title: item.title) }
-            .fullScreenCover(item: $model, onDismiss: { Task { await reload() } }) { item in ModelView(scan: item.scan) }
-        }
-        .preferredColorScheme(.dark)
-        .task { await reload() }
-    }
-
-    private func card(_ s: ScanInfo) -> some View {
-        Button { model = ModelItem(scan: s.url) } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(white: 0.09))
-                    if let img = UIImage(contentsOfFile: ModelStore.thumb(s.url).path) {
-                        Image(uiImage: img).resizable().scaledToFill()
-                    } else {
-                        Image(systemName: s.finished ? "cube" : "exclamationmark.triangle")
-                            .font(.system(size: 30, weight: .light))
-                            .foregroundStyle(.secondary)
-                    }
-                    if zipping == s.url { Color.black.opacity(0.4); ProgressView().tint(.white) }
-                }
-                .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                Text(ScanInfo.title(s.name)).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                Text(subtitle(s)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
-        }
-        .buttonStyle(.plain)
-        .disabled(!s.finished)
-        .contextMenu {
-            if s.hasModel {
-                Button { shareSTL(s) } label: { Label("Share Model (.stl)", systemImage: "square.and.arrow.up") }
-            }
-            Button { share(s) } label: { Label("Share Scan Data (.zip)", systemImage: "doc.zipper") }
-            if s.finished {
-                Button { view3D(s) } label: { Label("View One Depth Frame", systemImage: "camera.metering.center.weighted") }
-            }
-            Divider()
-            Button(role: .destructive) { toDelete = s } label: { Label("Delete", systemImage: "trash") }
-        }
-    }
-
-    private func subtitle(_ s: ScanInfo) -> String {
-        guard s.finished else { return "Interrupted" }
-        return String(format: "%.0f s · %.0f MB", s.seconds, Double(s.bytes) / 1e6)
-    }
-
-    private func shareSTL(_ s: ScanInfo) {
-        if let url = ModelStore.shareableSTL(s.url) { sharing = ShareItem(url: url) } else { error = "Couldn't read the model." }
-    }
-
-    @State private var thumbsVersion = 0
-
-    private func reload() async {
-        loading = scans.isEmpty
-        scans = await Task.detached { ScanInfo.loadAll() }.value
-        loading = false
-        let missing = scans.filter { $0.hasModel && !FileManager.default.fileExists(atPath: ModelStore.thumb($0.url).path) }
-        for s in missing {
-            if await Task.detached(priority: .utility, operation: { ModelStore.ensureThumbnail(s.url) }).value { thumbsVersion += 1 }
-        }
-    }
-
-    private func share(_ s: ScanInfo) {
-        zipping = s.url
-        Task {
-            let r = await Task.detached { Result { try s.zipped() } }.value
-            zipping = nil
-            switch r {
-            case .success(let url): sharing = ShareItem(url: url)
-            case .failure(let e): error = e.localizedDescription
-            }
-        }
-    }
-
-    /// Show the middle frame of a scan in 3D: a quick look at what the depth camera saw.
-    private func view3D(_ s: ScanInfo) {
-        Task {
-            if let snap = await Task.detached(operation: { DepthSnapshot.load(session: s.url) }).value {
-                viewing = SelfieItem(snapshot: snap, title: "One frame of \(ScanInfo.title(s.name))")
-            } else {
-                error = "Couldn't read a frame from \(s.name)."
-            }
-        }
-    }
-
-    private func delete(_ s: ScanInfo) {
-        try? FileManager.default.removeItem(at: s.url)
-        scans.removeAll { $0.url == s.url }
-    }
-}
+import UniformTypeIdentifiers
 
 struct ShareItem: Identifiable {
     let url: URL
@@ -226,4 +12,445 @@ struct ActivityView: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+struct ScansView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    @AppStorage(AppSettings.keepRawKey) private var keepRaw = false
+    @AppStorage("scanList") private var list = false
+    @AppStorage("paintedThumbs") private var painted = false
+    @AppStorage("scanSort") private var sort = ScanSort.newest
+    @ObservedObject private var favorites = ScanFavorites.shared
+    @State private var starsOnly = false
+    @State private var selecting = false
+    @State private var selected = Set<String>()
+    @State private var scans: [ScanInfo] = []
+    @State private var loading = true
+    @State private var sharing: ShareItem?
+    @State private var viewing: SelfieItem?
+    @State private var model: ModelItem?
+    @State private var error: String?
+    @State private var confirmation: ScanBatch?
+    @State private var pendingUpload: ScanBatch?
+    @State private var picking = false
+    @State private var explainFolder = false
+    @State private var work: String?
+    @State private var fraction = 0.0
+    @State private var generation = UUID()
+    @State private var exportFolder: URL?
+
+    private var visible: [ScanInfo] {
+        scans.filter { !starsOnly || favorites.names.contains($0.name) }.sorted(by: sort.before)
+    }
+    private var selection: [ScanInfo] { visible.filter { selected.contains($0.name) } }
+    private var busy: Bool { work != nil }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                summary
+                if loading { Spacer(); ProgressView(); Spacer() }
+                else if visible.isEmpty {
+                    ContentUnavailableView(starsOnly ? "No favorites" : "No scans yet",
+                                           systemImage: starsOnly ? "star" : "viewfinder",
+                                           description: Text(starsOnly ? "Star a scan to see it here." : "Your saved models will appear here."))
+                } else { collection }
+            }
+            .background(Color.graphite.ignoresSafeArea())
+            .navigationTitle(selecting ? "\(selection.count) selected" : starsOnly ? "Favorites" : "Scans")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { toolbar }
+            .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
+            .disabled(busy)
+            .overlay {
+                if let work {
+                    ZStack {
+                        Color.black.opacity(0.5).ignoresSafeArea()
+                        VStack(spacing: 14) {
+                            ProgressView()
+                            Text(work).font(.headline)
+                            if fraction > 0 { ProgressView(value: fraction) }
+                        }.padding(24).frame(maxWidth: 310).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
+                    }
+                }
+            }
+            .confirmationDialog("\(confirmation?.action.rawValue ?? "Delete")?", isPresented: Binding(
+                get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+                titleVisibility: .visible, presenting: confirmation) { batch in
+                Button(batch.action == .compact ? "Delete Raw Scan" : "Delete \(batch.scans.count) \(batch.scans.count == 1 ? "Scan" : "Scans")", role: .destructive) { run(batch) }
+            } message: { batch in Text(batch.warning(stars: favorites.names)) }
+            .alert("Scan Library", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("OK") {}
+            } message: { Text(error ?? "") }
+            .alert("Choose an iCloud Drive folder", isPresented: $explainFolder) {
+                Button("Choose Folder") { picking = true }
+                Button("Cancel", role: .cancel) { pendingUpload = nil }
+            } message: {
+                Text("In Files, browse to iCloud Drive and select or create a Facer folder. Each ZIP includes the model and any retained raw photos and depth data. Choose a private folder.")
+            }
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+                defer { pendingUpload = nil }
+                do {
+                    try ScanArchive.remember(result.get())
+                    if let batch = pendingUpload { run(batch) } else { Task { await reload() } }
+                } catch { self.error = error.localizedDescription }
+            }
+            .sheet(item: $sharing, onDismiss: cleanExport) { ActivityView(items: [$0.url]) }
+            .fullScreenCover(item: $viewing) { SelfieView(snapshot: $0.snapshot, title: $0.title) }
+            .fullScreenCover(item: $model, onDismiss: { Task { await reload() } }) { ModelView(scan: $0.scan, regenerate: $0.regenerate) }
+        }
+        .interactiveDismissDisabled(busy)
+        .tint(.seafoam)
+        .preferredColorScheme(.dark)
+        .task {
+            await reload()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(6))
+                guard !Task.isCancelled, phase == .active, !busy, model == nil else { continue }
+                if scans.contains(where: { $0.cloud != .none }) {
+                    let snapshot = scans, token = generation
+                    let updated = await Task.detached { ScanArchive.refreshed(snapshot) }.value
+                    if generation == token && !busy && updated != scans { scans = updated }
+                }
+            }
+        }
+        .onChange(of: phase) { _, new in
+            if new == .active && !busy && model == nil { Task { await reload() } }
+        }
+    }
+
+    private var summary: some View {
+        HStack {
+            Text(selecting ? "\(selection.storage) selected" : "\(scans.count) \(scans.count == 1 ? "scan" : "scans")")
+            Spacer()
+            Label("\(scans.filter(\.local).storage) on iPhone", systemImage: "iphone")
+        }
+        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        .padding(.horizontal, 16).padding(.vertical, 10)
+    }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            if selecting {
+                Button(selection.count == visible.count ? "Deselect All" : "Select All") {
+                    selected = selection.count == visible.count ? [] : Set(visible.map(\.id))
+                }
+            } else {
+                Menu {
+                    Picker("Layout", selection: $list) {
+                        Label("Grid", systemImage: "square.grid.2x2").tag(false)
+                        Label("List", systemImage: "list.bullet").tag(true)
+                    }.pickerStyle(.inline)
+                    Picker("Previews", selection: $painted) {
+                        Text("Clay").tag(false)
+                        Text("Painted").tag(true)
+                    }
+                    Picker("Sort by", selection: $sort) {
+                        ForEach(ScanSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Toggle(isOn: $starsOnly) { Label("Favorites only", systemImage: "star") }
+                    Divider()
+                    Toggle("Keep Raw Scans", isOn: $keepRaw)
+                    Button { pendingUpload = nil; picking = true } label: {
+                        Label("Choose iCloud Drive Folder", systemImage: "folder")
+                    }
+                } label: { Image(systemName: "slider.horizontal.3") }.accessibilityLabel("Scan Settings")
+            }
+        }
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            if !selecting && !visible.isEmpty { Button("Select") { selecting = true } }
+            Button(selecting ? "Cancel" : "Done") { if selecting { endSelection() } else { dismiss() } }
+        }
+    }
+
+    @ViewBuilder private var collection: some View {
+        if list {
+            List(visible) { s in
+                row(s)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 8))
+                    .listRowBackground(favorites.names.contains(s.name) ? Color.yellow.opacity(0.055) : Color.clear)
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        if !selecting { favoriteButton(s).tint(.yellow) }
+                    }
+                    .swipeActions(allowsFullSwipe: false) {
+                        if !selecting {
+                            action(s.local ? .removeLocal : .removeCloud, [s], "trash")
+                            if s.local { action(.export, [s], "square.and.arrow.up").tint(.blue) }
+                            else { action(.download, [s], "icloud.and.arrow.down").tint(.blue) }
+                        }
+                    }
+            }
+            .listStyle(.plain).scrollContentBackground(.hidden).refreshable { await reload() }
+        } else {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 225), spacing: 10)], spacing: 16) {
+                    ForEach(visible) { row($0) }
+                }.padding(.horizontal, 12).padding(.bottom)
+            }.refreshable { await reload() }
+        }
+    }
+
+    private func row(_ s: ScanInfo) -> some View {
+        let layout = list ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+        let starred = favorites.names.contains(s.name)
+        return Button { open(s) } label: {
+            layout {
+                ScanPreview(scan: s, painted: painted, paused: busy || model != nil)
+                    .aspectRatio(list ? 0.85 : 1, contentMode: .fit)
+                    .frame(width: list ? 58 : nil)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(starred ? Color.yellow.opacity(0.8) : .clear, lineWidth: 1.5))
+                    .overlay(alignment: .topLeading) {
+                        if starred {
+                            Image(systemName: "star.fill").font(.caption).foregroundStyle(.yellow)
+                                .padding(5).background(.black.opacity(0.7), in: Circle()).padding(3).accessibilityLabel("Favorite")
+                        }
+                    }
+                VStack(alignment: .leading, spacing: 3) {
+                    if list { Text(s.name).font(.subheadline.bold()).lineLimit(1) }
+                    Text(ScanInfo.title(s.name)).font(list ? .caption : .subheadline.weight(.semibold)).lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(s.size)
+                        if s.cloud != .none || list {
+                            Text("·")
+                            Text(s.location).foregroundStyle(s.cloud == .unavailable ? Color.orange : Color.seafoam)
+                        }
+                    }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    if list && !s.local { Text("0 bytes on iPhone").font(.caption2).foregroundStyle(.secondary) }
+                    if s.compact { Text("Compact").font(.caption).foregroundStyle(.secondary) }
+                    if !s.finished { Text("Interrupted").font(.caption).foregroundStyle(.orange) }
+                }.minimumScaleFactor(0.77)
+                if list { Spacer(minLength: 40) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu { if !selecting { actions(s) } }
+        .overlay(alignment: list ? .trailing : .topTrailing) {
+            if selecting {
+                let checked = selected.contains(s.id)
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .font(.title2).foregroundStyle(checked ? Color.seafoam : Color.white)
+                    .background(.black.opacity(0.55), in: Circle()).padding(10)
+                    .allowsHitTesting(false)
+            } else {
+                Menu { actions(s) } label: {
+                    Image(systemName: "ellipsis").font(.subheadline.bold()).foregroundStyle(.white)
+                        .frame(width: 30, height: 30).background(.black.opacity(0.65), in: Circle())
+                        .frame(width: 44, height: 44)
+                }.accessibilityLabel("Scan actions")
+            }
+        }
+        .accessibilityAddTraits(selected.contains(s.id) ? .isSelected : [])
+    }
+
+    private func open(_ s: ScanInfo) {
+        if selecting {
+            if !selected.insert(s.id).inserted { selected.remove(s.id) }
+        } else if s.cloud == .unavailable && !s.local {
+            error = "Check that the ZIP is still in your original iCloud Drive folder, then choose that folder in Scan Settings."
+        } else if !s.local { run(ScanBatch(action: .download, scans: [s])) }
+        else if s.finished { model = ModelItem(scan: s.url) }
+        else { error = "This scan was interrupted. You can still export its data." }
+    }
+
+    private func favoriteButton(_ s: ScanInfo) -> some View {
+        let starred = favorites.names.contains(s.name)
+        return Button { favorites.toggle(s.name) } label: {
+            Label(starred ? "Remove Favorite" : "Favorite", systemImage: starred ? "star.slash" : "star")
+        }
+    }
+
+    @ViewBuilder private func actions(_ s: ScanInfo) -> some View {
+        favoriteButton(s)
+        if s.local && s.finished && !s.compact {
+            Button { model = ModelItem(scan: s.url, regenerate: true) } label: { Label("Regenerate Model", systemImage: "arrow.clockwise") }
+            Button { view3D(s) } label: { Label("View One Depth Frame", systemImage: "camera.metering.center.weighted") }
+        }
+        if s.hasModel {
+            Button {
+                work = "Preparing STL"
+                Task {
+                    defer { work = nil }
+                    do {
+                        let url = try await Task.detached { try ModelStore.shareableSTL(s.url) }.value
+                        exportFolder = url.deletingLastPathComponent()
+                        sharing = ShareItem(url: url)
+                    } catch { self.error = error.localizedDescription }
+                }
+            } label: { Label("Share Model (.stl)", systemImage: "square.and.arrow.up") }
+        }
+        action(.compact, [s], "cube")
+        if s.local { action(.export, [s], "doc.zipper") }
+        Divider()
+        if s.cloud == .unavailable || s.cloud == .pending {
+            Button("Check iCloud Status") { Task { await reload() } }
+        }
+        storageActions([s])
+        deleteActions([s])
+    }
+
+    private var selectionBar: some View {
+        HStack {
+            Button { run(ScanBatch(action: .export, scans: selection)) } label: {
+                Label("Export ZIP", systemImage: "square.and.arrow.up")
+            }.disabled(selection.contains { !$0.local })
+            Spacer()
+            Menu { storageActions(selection) } label: { Label("iCloud", systemImage: "icloud") }
+                .disabled(!selection.contains(where: ScanAction.upload.accepts) && !selection.contains(where: ScanAction.download.accepts))
+            Spacer()
+            if selection.count == 1, let scan = selection.first, ScanAction.compact.accepts(scan) {
+                Button("Compact") { confirmation = ScanBatch(action: .compact, scans: [scan]) }
+                Spacer()
+            }
+            Menu { deleteActions(selection) } label: { Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44) }
+                .accessibilityLabel("Delete copies")
+                .disabled(!selection.contains(where: ScanAction.removeLocal.accepts) && !selection.contains(where: ScanAction.removeCloud.accepts))
+        }
+        .font(.subheadline.weight(.semibold)).padding(.horizontal, 20).padding(.vertical, 6)
+        .background(.regularMaterial).disabled(selection.isEmpty)
+    }
+
+    @ViewBuilder private func storageActions(_ items: [ScanInfo]) -> some View {
+        action(.upload, items, "icloud.and.arrow.up")
+        action(.download, items, "icloud.and.arrow.down")
+    }
+
+    @ViewBuilder private func deleteActions(_ items: [ScanInfo]) -> some View {
+        let backedUp = items.filter { $0.local && $0.cloud == .verified }
+        if !backedUp.isEmpty && items.contains(where: { $0.cloud == .none }) {
+            Button(role: .destructive) {
+                confirmation = ScanBatch(action: .removeLocal, scans: backedUp)
+            } label: {
+                Label("Remove Only Backed-Up Downloads (\(backedUp.count))", systemImage: "icloud")
+            }
+        }
+        action(.removeLocal, items, "iphone")
+        action(.removeCloud, items, "icloud.slash")
+    }
+
+    @ViewBuilder private func action(_ kind: ScanAction, _ items: [ScanInfo], _ icon: String) -> some View {
+        let matching = items.filter(kind.accepts)
+        let deletion = kind == .removeLocal || kind == .removeCloud || kind == .compact
+        if !matching.isEmpty {
+            Button(role: deletion ? .destructive : nil) {
+                let batch = ScanBatch(action: kind, scans: matching)
+                if deletion { confirmation = batch }
+                else if kind == .upload && !ScanArchive.configured { pendingUpload = batch; explainFolder = true }
+                else { run(batch) }
+            } label: {
+                Label(kind.rawValue + (items.count > 1 ? " (\(matching.count))" : ""), systemImage: icon)
+            }
+        }
+    }
+
+    private func endSelection() { selecting = false; selected.removeAll() }
+
+    private func reload() async {
+        let token = UUID()
+        generation = token
+        let items = await Task.detached { ScanArchive.library() }.value
+        guard token == generation else { return }
+        scans = items
+        selected.formIntersection(items.map(\.id))
+        loading = false
+    }
+
+    private func cleanExport() {
+        if let exportFolder { try? FileManager.default.removeItem(at: exportFolder) }
+        exportFolder = nil
+    }
+
+    private func run(_ batch: ScanBatch) {
+        guard !busy else { return }
+        let kind = batch.action, items = batch.scans
+        let ids = Set(items.map(\.id))
+        let title: String
+        switch kind {
+        case .upload: title = "Preparing iCloud archive"
+        case .download: title = "Downloading and restoring"
+        case .removeLocal: title = "Checking and removing scans"
+        case .removeCloud: title = "Removing iCloud archives"
+        case .compact: title = "Saving editable color model"
+        case .export: title = "Creating ZIP"
+        }
+        work = title
+        fraction = 0
+        generation = UUID()
+        Task {
+            var failures = [String]()
+            var exported: URL?
+            for (i, s) in items.enumerated() {
+                let count = kind == .export ? 1 : items.count
+                fraction = Double(i) / Double(count)
+                work = count > 1 ? "\(title) · \(i + 1) of \(count)" : title
+                let progress: @Sendable (Double) -> Void = { value in
+                    Task { @MainActor in fraction = max(fraction, (Double(i) + value) / Double(count)) }
+                }
+                let result = await Task.detached { () -> Result<URL?, Error> in
+                    Result {
+                        switch kind {
+                        case .compact: try CompactScan.convert(s.url)
+                        case .upload: try ScanArchive.upload(s, progress: progress)
+                        case .download: try ScanArchive.download(s, progress: progress)
+                        case .removeLocal: try ScanArchive.removeLocal(s)
+                        case .removeCloud: try ScanArchive.removeCloud(s)
+                        case .export: return try ScanArchive.export(items, progress: progress)
+                        }
+                        return nil
+                    }
+                }.value
+                switch result {
+                case .success(let url):
+                    exported = url
+                    if kind.lastCopy(s) { favorites.remove([s.name]) }
+                case .failure(let e): failures.append("\(s.name) — \(e.localizedDescription)")
+                }
+                if kind == .export { break }
+            }
+            await reload()
+            endSelection()
+            work = nil
+            if let exported {
+                exportFolder = exported.deletingLastPathComponent()
+                sharing = ShareItem(url: exported)
+            }
+            if !failures.isEmpty { error = failures.joined(separator: "\n") }
+            else if kind == .upload && scans.contains(where: { ids.contains($0.id) && $0.cloud != .verified }) {
+                error = "ZIPs saved to the selected folder. Facer will keep your iPhone copies until iCloud confirms the uploads. If confirmation is unavailable, check the archives in Files."
+            }
+        }
+    }
+
+    private func view3D(_ s: ScanInfo) {
+        Task {
+            if let snap = await Task.detached(operation: { DepthSnapshot.load(session: s.url) }).value {
+                viewing = SelfieItem(snapshot: snap, title: "One frame of \(ScanInfo.title(s.name))")
+            } else { error = "Couldn’t read a frame from \(s.name)." }
+        }
+    }
+}
+
+private struct ScanPreview: View {
+    let scan: ScanInfo
+    let painted: Bool
+    let paused: Bool
+    @State private var image: UIImage?
+
+    var body: some View {
+        Color.panel.overlay {
+            if let image { Image(uiImage: image).resizable().scaledToFill() }
+            else { Image(systemName: scan.finished ? "cube" : "exclamationmark.triangle").font(.title2).foregroundStyle(.secondary) }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !scan.local { Image(systemName: "icloud.and.arrow.down.fill").padding(6).background(.black.opacity(0.65), in: Circle()).padding(3) }
+        }
+        .task(id: "\(scan.name)-\(painted)-\(paused)-\(scan.local)-\(scan.hasModel)") {
+            guard !paused else { return }
+            image = UIImage(contentsOfFile: scan.thumbnail(painted).path)
+            await ThumbnailWorker.shared.render(scan, painted: painted)
+            if !Task.isCancelled { image = UIImage(contentsOfFile: scan.thumbnail(painted).path) }
+        }
+    }
 }

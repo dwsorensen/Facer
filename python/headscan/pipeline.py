@@ -202,6 +202,7 @@ def reconstruct(sess: Session, p: Params | None = None, progress=None) -> Result
 
     vol.integrate(fuse0, intr, T_wc0, subpix=p.subpix, angle_weight=p.angle_weight)
     poses = [T_wc0]
+    saw_back = False
     infos = [dict(ok=True, n=0)]
     T_prev = T_wc0
     vel = np.eye(4)
@@ -244,7 +245,10 @@ def reconstruct(sess: Session, p: Params | None = None, progress=None) -> Result
             R_att_prev = R_att
             continue
         if info.get("rms", 0) <= p.max_fuse_rms:
-            vol.integrate(fuse, intr, T, subpix=p.subpix, angle_weight=p.angle_weight)
+            facing = T_wc0[:3, 2] @ T[:3, 2]
+            saw_back = saw_back or facing < -0.5
+            vol.integrate(fuse, intr, T, subpix=p.subpix, angle_weight=p.angle_weight,
+                          revisiting=saw_back and facing > 0)
         else:
             info = dict(info, fused=False)
         vel = T @ np.linalg.inv(T_prev)

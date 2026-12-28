@@ -118,6 +118,44 @@ final class VolumeTests: XCTestCase {
         XCTAssertGreaterThan(full.faces.count, 1000)
     }
 
+    func testLiveModelReplacementPreservesDetailAndRawData() throws {
+        let fm = FileManager.default
+        let scan = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: scan, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: scan) }
+        let raw = scan.appendingPathComponent("session.json")
+        try Data("original".utf8).write(to: raw)
+        let v = try FakeVolume(frontOnly: true)
+        let stats = ModelBuilder.Stats(frames: 80, lost: 0, fitMM: 1, seconds: 3, live: false)
+        let (mesh, info) = try ModelBuilder.finish(v, stats: stats, settings: .livePreview, scan: scan)
+        XCTAssertEqual(info.holeFilledPercent, 0)
+        XCTAssertEqual(mesh.confidence[0], 0.9, accuracy: 0.001)
+        var invalid = info
+        invalid.seconds = .nan
+        XCTAssertThrowsError(try ModelStore.publish(mesh, invalid, volume: v, scan: scan))
+        XCTAssertEqual(ModelStore.loadInfo(scan)?.frames, 80)
+        var replacement = info
+        replacement.frames = 90
+        try ModelStore.publish(mesh, replacement, volume: v, scan: scan)
+        let (saved, updated) = try XCTUnwrap(ModelStore.load(scan))
+        XCTAssertEqual(updated.frames, 90)
+        XCTAssertTrue(saved.isPreview)
+        XCTAssertEqual(saved.vertices, mesh.vertices)
+        XCTAssertEqual(saved.normals, mesh.normals)
+        XCTAssertEqual(saved.confidence, mesh.confidence)
+        XCTAssertEqual(saved.faces, mesh.faces)
+        XCTAssertTrue(fm.fileExists(atPath: ModelStore.thumb(scan).path))
+        XCTAssertEqual(try Data(contentsOf: raw), Data("original".utf8))
+    }
+
+    func testStatueEditDoesNotChangeCaptureOrRegenerationMode() {
+        let defaults = UserDefaults.standard
+        let old = defaults.data(forKey: AppSettings.meshKey)
+        defer { defaults.set(old, forKey: AppSettings.meshKey) }
+        AppSettings.mesh = MeshSettings().with(.natural)
+        XCTAssertTrue(AppSettings.mesh.preview)
+    }
+
     func testNewScansStartWithTheLiveViewSurface() throws {
         XCTAssertTrue(MeshSettings.livePreview.preview)
         XCTAssertFalse(MeshSettings().preview)

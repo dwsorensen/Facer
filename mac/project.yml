@@ -1,0 +1,27 @@
+name: FacerMac
+targets:
+  FacerMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - FacerMac
+      - ../ios/Fusion
+      - ../ios/Character
+      - ../ios/Facer/ModelStore.swift
+      - ../ios/Facer/Selfie3D.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.facer.viewer
+        PRODUCT_NAME: Facer
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Facer records lines for your model to say. If you clone a voice, that recording is sent to Google.
+        CODE_SIGN_IDENTITY: "-"
+        SWIFT_VERSION: "5.0"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) FACER_VIEWER"
+        ONLY_ACTIVE_ARCH: YES
+schemes:
+  FacerMac:
+    build:
+      targets:
+        FacerMac: all

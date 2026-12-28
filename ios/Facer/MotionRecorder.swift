@@ -61,7 +61,7 @@ final class MotionRecorder {
         return ring.last
     }
 
-    func nearest(to t: Double) -> MotionSample? {
+    func nearest(to t: Double, interpolate: Bool = false) -> MotionSample? {
         lock.lock()
         defer { lock.unlock() }
         guard !ring.isEmpty else { return nil }
@@ -71,6 +71,19 @@ final class MotionRecorder {
             let dt = abs(s.t - t)
             if dt < bestDt { best = s; bestDt = dt }
             if s.t < t - 0.1 { break }
+        }
+        if interpolate {
+            // Don't reuse a stalled motion stream as evidence of zero rotation.
+            guard bestDt <= 0.025 else { return nil }
+            if let hi = ring.lastIndex(where: { $0.t <= t }), hi + 1 < ring.count {
+                let a = ring[hi], b = ring[hi + 1], span = b.t - a.t
+                if span > 0 && span <= 0.030 {
+                    let u = (t - a.t) / span
+                    best.quaternion = simd_slerp(a.quaternion, b.quaternion, u)
+                    best.gravity = a.gravity + u * (b.gravity - a.gravity)
+                    best.t = t
+                }
+            }
         }
         return best
     }

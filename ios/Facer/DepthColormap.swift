@@ -10,16 +10,20 @@ enum DepthStyle: String, CaseIterable, Identifiable {
     // plain colour scales
     case turbo, viridis, magma, grey
     // contour themes ("contours" is the original teal-and-yellow one, kept for saved settings)
+    case tide, iris, dune
     case contours, topo, heat, arctic, ember, miami, paper
     var id: String { rawValue }
 
     static let colourScales: [DepthStyle] = [.turbo, .viridis, .magma, .grey]
-    static let contourThemes: [DepthStyle] = [.contours, .topo, .heat, .arctic, .ember, .miami, .paper]
+    static let contourThemes: [DepthStyle] = [.tide, .iris, .dune, .contours, .topo, .heat, .arctic, .ember, .miami, .paper]
 
     var isContour: Bool { !DepthStyle.colourScales.contains(self) }
 
     var name: String {
         switch self {
+        case .tide: return "Tide"
+        case .iris: return "Iris"
+        case .dune: return "Dune"
         case .turbo: return "Turbo"
         case .viridis: return "Viridis"
         case .magma: return "Magma"
@@ -102,6 +106,19 @@ enum DepthColormap {
             .turbo: Palette(base: turbo), .viridis: Palette(base: viridis),
             .magma: Palette(base: magma), .grey: Palette(base: grey),
         ]
+        // Muted relief with a bright index line every fifth interval.
+        let tide = [0x081419, 0x103039, 0x155653, 0x388475].map(rgb)
+        p[.tide] = theme(base: { ramp(tide, $0) },
+                         minor: { mix(rgb(0x26717A), rgb(0x84E5C4), $0) },
+                         major: { mix(rgb(0x74DBD9), rgb(0xE0FFDF), $0) }, background: rgb(0x060E10))
+        let iris = [0x10102A, 0x292451, 0x54417C, 0x946EA4].map(rgb)
+        p[.iris] = theme(base: { ramp(iris, $0) },
+                         minor: { mix(rgb(0x6466AD), rgb(0xDEADF4), $0) },
+                         major: { mix(rgb(0x89CAFF), rgb(0xFFF2EE), $0) }, background: rgb(0x090919))
+        let dune = [0x754542, 0xBB7656, 0xE9B880, 0xFFE9BD].map(rgb)
+        p[.dune] = theme(base: { ramp(dune, $0) },
+                         minor: { mix(ramp(dune, $0), rgb(0x672E22), 0.48) },
+                         major: { _ in rgb(0x49222C) }, background: rgb(0x24171A))
         // Night: dim blue-grey, teal lines, pale yellow every fifth
         p[.contours] = theme(base: { x in (0.05 + 0.20 * x, 0.08 + 0.25 * x, 0.14 + 0.30 * x) },
                              minor: { _ in rgb(0x3CB4C8) }, major: { _ in rgb(0xFFF0A0) })

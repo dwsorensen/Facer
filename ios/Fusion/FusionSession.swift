@@ -18,6 +18,7 @@ struct FusionIntrinsics {
 struct FusionSession {
     struct Frame {
         var depthFile: String
+        var colorFile: String? = nil
         var gravityDevice: SIMD3<Double>?
         var attitudeDevice: simd_quatd? = nil     // CoreMotion attitude, reference <- device
         var t: Double? = nil                      // capture time, seconds
@@ -28,10 +29,13 @@ struct FusionSession {
     let depthScale: Double
     /// The app's "exclude beyond" distance while recording (metres), if it saved one.
     let maxDepth: Double?
+    let trackingMode: TrackingMode
+    let targetGridMM: Double?
     let frames: [Frame]
     let cameraFromDevice: simd_double3x3
     /// For each output pixel, the input pixel to take (nearest, never interpolated), -1 = none.
     let remap: [Int32]
+    let photoLens: PhotoLens
 
     enum LoadError: Error, CustomStringConvertible {
         case badJSON(String)
@@ -49,6 +53,8 @@ struct FusionSession {
               let w = num(k, "width"), let h = num(k, "height") else { throw LoadError.badJSON("intrinsics") }
         intrinsics = FusionIntrinsics(fx: fx, fy: fy, cx: cx, cy: cy, width: Int(w), height: Int(h))
         depthScale = num(meta["depth"] as? [String: Any], "scale_m") ?? 1e-4
+        trackingMode = TrackingMode(rawValue: meta["tracking_mode"] as? String ?? "") ?? .claude
+        targetGridMM = (meta["target_grid_mm"] as? NSNumber)?.doubleValue
         maxDepth = (meta["max_depth_m"] as? NSNumber)?.doubleValue
 
         var C = matrix_identity_double3x3
@@ -68,15 +74,17 @@ struct FusionSession {
             if let a = f["attitude_device_wxyz"] as? [NSNumber], a.count == 4 {
                 q = simd_normalize(simd_quatd(ix: a[1].doubleValue, iy: a[2].doubleValue, iz: a[3].doubleValue, r: a[0].doubleValue))
             }
-            return Frame(depthFile: d, gravityDevice: g, attitudeDevice: q, t: (f["t"] as? NSNumber)?.doubleValue)
+            return Frame(depthFile: d, colorFile: f["color"] as? String, gravityDevice: g, attitudeDevice: q, t: (f["t"] as? NSNumber)?.doubleValue)
         }
 
         let n = intrinsics.width * intrinsics.height
         if let ld = meta["lens_distortion"] as? [String: Any],
            let lut = (ld["lookup_table"] as? [NSNumber])?.map({ $0.doubleValue }), lut.count > 1,
            let c = (ld["center"] as? [NSNumber])?.map({ $0.doubleValue }), c.count == 2 {
+            photoLens = PhotoLens(center: SIMD2(Float(c[0]),Float(c[1])), lut: lut.map(Float.init), width: intrinsics.width, height: intrinsics.height)
             remap = FusionSession.remapTable(lut: lut, center: (c[0], c[1]), width: intrinsics.width, height: intrinsics.height)
         } else {
+            photoLens = PhotoLens()
             remap = (0..<n).map { Int32($0) }
         }
     }

@@ -2,7 +2,7 @@
 
 One folder per scan. The iPhone app writes it to `Documents/Scans/<yyyyMMdd-HHmmss>/` (visible in
 the Files app and in Finder › iPhone › Files › Facer). The app's Scans screen can also share a
-scan as `<name>.zip` (the folder at the top level of the zip); `reconstruct.py` and
+scan as `<name>.zip` (the folder at the top level of the zip). For raw scans, `reconstruct.py` and
 `check_gravity.py` accept the zip directly. The synthetic generator writes the same
 layout. `python/headscan/session.py` reads it.
 
@@ -12,8 +12,9 @@ layout. `python/headscan/session.py` reads it.
   depth/000000.u16     one file per frame
   color/000000.jpg     optional, same instant and orientation as the depth frame
   model/               optional, written by the app's on-device fusion; readers ignore it
-    head.stl           binary STL, millimetres, print frame (z up, base at z = 0, centred in x/y)
-    head.ply           binary PLY, world frame, metres, per-vertex float "confidence" (0 = filled in)
+    head.stl           legacy or exported binary STL, millimetres, print frame (z up, base at z = 0, centred in x/y)
+    head.ply           binary PLY, world frame, metres, per-vertex float "confidence"
+                       (live surface uses clamp((weight - 1) / 10, 0, 1), statue uses 0 for fill)
                        and, from 2026-12-07, nx ny nz (shading normal from the field gradient)
     info.json          triangles, size, hole-filled %, timing, up vector, cut height, mesh settings
     volume.bin         the fused volume, for re-meshing with other settings: "FCRV", uint32 header
@@ -22,6 +23,23 @@ layout. `python/headscan/session.py` reads it.
                        voxel index (i * ny + j) * nz + k
     thumb.jpg          small render for the scan list
 ```
+
+## Compact models
+
+The default iPhone save replaces the raw session after color processing and verification.
+`compact.json` stores the frame count (`frames`) and duration (`seconds`). It replaces
+`session.json`, `depth/` and `color/`. Keep Raw Scans retains the session layout above.
+Both modes save the PLY, model metadata, editable volume and thumbnails. STL is generated on demand.
+
+`model/surface-v1.plist` is a binary property list with world-space `positions` (16-byte
+SIMD3<Float> stride), `rgba` (four bytes per vertex), `uv` (two floats per vertex or empty)
+and an optional masked PNG `texture`. The alpha channel controls front texture blending.
+Samples stay in their original coordinates when the mesh changes. Compact models support
+re-meshing but have no source frames for tracking, depth playback or Python reconstruction.
+
+## Optional capture resolution fields
+
+New sessions store `resolution` (standard, hd, ultra), `target_grid_mm` (requested reconstruction spacing) and `color` (actual width, height, jpeg_quality). Older sessions omit these keys. A frame may omit its photo when the encoder is busy. Color and depth cover the same field of view. Apply distortion in depth coordinates, then convert each pixel center with `(x + 0.5) * colorWidth / depthWidth - 0.5` and likewise for y. Use the delivered dimensions, even for fallback camera formats. The actual refined grid is in `model/info.json` under `detailVoxelMM` when available.
 
 ## Depth files
 
@@ -47,6 +65,7 @@ Why uint16 and not float16: float16 has only 10 mantissa bits, so at 0.25 to 0.5
   "created": "2026-12-05T15:04:05Z",
   "device": "iPhone16,1",
   "system": "26.1",
+  "tracking_mode": "GPT",           // GPT or Claude. Absent on legacy sessions, which replay with Claude.
   "scan_mode": "orbit",             // older sessions may say "swivel"; nothing reads it
   "max_depth_m": 0.8,               // optional: the app's "exclude beyond" distance while recording;
                                     // reconstruct.py uses it as --z-max when that isn't given

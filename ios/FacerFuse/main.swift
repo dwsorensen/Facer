@@ -39,6 +39,9 @@ func option(_ f: String) -> String? {
     defer { args.removeSubrange(i...(i + 1)) }
     return args[i + 1]
 }
+let modeOption = option("--tracking")
+if let name = modeOption, TrackingMode(rawValue: name) == nil { fail("--tracking GPT or Claude") }
+let trackingOnly = flag("--tracking-only")
 let python = flag("--python")
 let wantPreview = flag("--preview")
 let wantViews = flag("--views")
@@ -121,6 +124,7 @@ do {
     let n = min(s.frames.count, maxFrames)
     print("\(s.frames.count) frames in \(root.path), fusing \(n)")
     var params = python ? FusionParams.pythonReference : FusionParams()
+    params.trackingMode = modeOption.flatMap(TrackingMode.init(rawValue:)) ?? s.trackingMode
     if !python, let z = s.maxDepth { params.zMax = z }   // as recorded ("exclude beyond")
     if noGate { params.gateMove = 10; params.gateRotDeg = 180; params.maxFuseRms = 1 }
     let eng = try FusionEngine(intrinsics: s.intrinsics, remap: s.remap, params: params)
@@ -134,19 +138,31 @@ do {
         tRead += Date().timeIntervalSince(a)
         let b = Date()
         if i == 0 {
-            try eng.begin(depth: d, gravityCamera: s.gravityCamera(0), gyro: noGyro ? nil : s.gyro(i))
+            try eng.begin(depth: d, gravityCamera: s.gravityCamera(0), gyro: noGyro ? nil : s.gyro(i), time: s.frames[i].t)
         } else {
-            let info = eng.add(depth: d, gap: liveSkip, gyro: noGyro ? nil : s.gyro(i))
+            let info = eng.add(depth: d, gap: liveSkip, gyro: noGyro ? nil : s.gyro(i), time: s.frames[i].t)
             if i % 50 == 0 || !info.ok {
                 print(String(format: "frame %4d  ok %@  pairs %5d  rms %.2f mm", i, info.ok ? "y" : "n", info.pairs, info.rmsMetres * 1e3))
             }
         }
         tFuse += Date().timeIntervalSince(b)
     }
+    if trackingOnly {
+        let report: [String: Any] = [
+            "mode": params.trackingMode.rawValue, "seconds": tFuse, "frame_ids": frameIds,
+            "poses_world_from_camera": eng.poses.map { T in (0..<4).map { r in (0..<4).map { T[$0][r] } } },
+            "info": eng.infos.map { f -> [String: Any] in
+                ["ok": f.ok, "pairs": f.pairs, "rms": f.rmsMetres, "fused": f.fused,
+                 "overlap": f.overlap, "translation": f.translation, "lever": f.lever, "support": f.support, "recovered": f.recovered]
+            }
+        ]
+        try JSONSerialization.data(withJSONObject: report).write(to: out.appendingPathComponent("tracking.json"))
+        exit(0)
+    }
     var model = eng
     if let mm = detailMM {
         let a = Date()
-        guard let (P, ok) = DetailPass.sessionPoses(count: n, frameIds: frameIds, poses: eng.poses, tracked: eng.infos.map(\.ok))
+        guard let (P, ok) = DetailPass.sessionPoses(count: n, frameIds: frameIds, poses: eng.poses, tracked: eng.infos.map(\.ok), interpolate: eng.params.trackingMode == .gpt)
         else { fail("nothing tracked") }
         let (fine, st) = try DetailPass.run(session: s, coarse: eng, frames: Array(0..<n), poses: P, ok: ok,
                                              voxel: mm / 1000, depthBelowCrown: max(settings.neckCutCM / 100 + 0.04, 0.30),
@@ -168,7 +184,7 @@ do {
     let pv = mesh.printFrameVertices()
     var lo = SIMD3<Float>(repeating: .infinity), hi = SIMD3<Float>(repeating: -.infinity)
     for p in pv { lo = simd_min(lo, p); hi = simd_max(hi, p) }
-    let filled = Double(mesh.confidence.filter { $0 < 0.5 }.count) / Double(max(mesh.confidence.count, 1)) * 100
+    let filled = settings.preview ? 0 : Double(mesh.confidence.filter { $0 < 0.5 }.count) / Double(max(mesh.confidence.count, 1)) * 100
     print(String(format: "read %.1f s, fuse %.1f s (%.1f ms/frame), mesh %.1f s; %d lost",
                  tRead, tFuse, tFuse / Double(frameIds.count) * 1e3, tMesh, lost))
     print(String(format: "%d triangles, %.0f x %.0f x %.0f mm, %.1f%% of vertices hole-filled, total %.1f s",

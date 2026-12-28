@@ -19,6 +19,8 @@ struct FusedMesh {
     /// Shading normals from the distance field's gradient (as the live view shades); nil: from the faces.
     var normals: [SIMD3<Float>]? = nil
 
+    var isPreview = false
+
     var isEmpty: Bool { faces.isEmpty }
 
     /// What the viewer shades with.
@@ -249,16 +251,16 @@ extension FusedVolume {
         var heights = mesh.vertices.map { Double(simd_dot($0, upF)) }
         heights.sort()
         let top = heights[min(Int(Double(heights.count - 1) * 0.999), heights.count - 1)]
-        let org = origin
+        // Store the same continuous coverage ramp used by the live Metal shader.
+        let org = SIMD3<Float>(origin)
         let conf = mesh.vertices.map { p -> Float in
-            let g = (SIMD3<Double>(p) - org) / vs - 0.5
-            let i = min(max(Int(g.x.rounded(.toNearestOrEven)), 0), nx - 1)
-            let j = min(max(Int(g.y.rounded(.toNearestOrEven)), 0), ny - 1)
-            let k = min(max(Int(g.z.rounded(.toNearestOrEven)), 0), nz - 1)
-            return min(max(W[(i * ny + j) * nz + k] / 8, 0), 1)
+            let g = (p - org) / Float(vs) - 0.5
+            let weight = MeshOps.sample(W, g, nx: nx, ny: ny, nz: nz)
+            return min(max((weight - 1) / 10, 0), 1)
         }
         var out = FusedMesh(vertices: mesh.vertices, faces: mesh.faces, confidence: conf,
                             cutHeight: top - neckCutCM / 100, up: upN)
+        out.isPreview = true
         out.normals = MeshOps.fieldNormals(T, nx: nx, ny: ny, nz: nz, origin: origin, voxel: vs,
                                            vertices: mesh.vertices, extracted: mesh.vertices, faceNormals: out.vertexNormals())
         return out
@@ -575,13 +577,24 @@ final class StoredVolume: FusedVolume {
         return out
     }
 
-    init(data: Data, device: MTLDevice? = nil) throws {
+    static func unpack(_ data: Data) throws -> (Header, Data) {
         guard data.count > 8, data.prefix(4) == Data("FCRV".utf8) else { throw FusionError.message("not a Facer volume") }
         let hl = Int(data.subdata(in: 4..<8).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.littleEndian)
+        guard hl < data.count - 8 else { throw CocoaError(.fileReadCorruptFile) }
         let h = try JSONDecoder().decode(Header.self, from: data.subdata(in: 8..<(8 + hl)))
+        guard h.dims.count == 3, h.dims.allSatisfy({ (1...16384).contains($0) }),
+              h.up.count == 3, h.origin.count == 3, h.voxel > 0, h.trunc > 0
+        else { throw CocoaError(.fileReadCorruptFile) }
         let raw = try (data.subdata(in: (8 + hl)..<data.count) as NSData).decompressed(using: .lz4) as Data
         let n = Int(h.dims[0]) * Int(h.dims[1]) * Int(h.dims[2])
-        guard raw.count == 2 * n, let dev = device ?? MTLCreateSystemDefaultDevice(),
+        guard raw.count == 2 * n else { throw CocoaError(.fileReadCorruptFile) }
+        return (h, raw)
+    }
+
+    init(data: Data, device: MTLDevice? = nil) throws {
+        let (h, raw) = try Self.unpack(data)
+        let n = raw.count / 2
+        guard let dev = device ?? MTLCreateSystemDefaultDevice(),
               let tb = dev.makeBuffer(length: n * 4, options: .storageModeShared),
               let wb = dev.makeBuffer(length: n * 4, options: .storageModeShared) else { throw FusionError.message("bad volume") }
         let T = tb.contents().bindMemory(to: Float.self, capacity: n)
@@ -861,8 +874,19 @@ enum MeshOps {
         m.vertices = v
     }
 
-    /// Taubin lambda|mu smoothing (Taubin 1995): a shrinking step then an inflating one, so noise
-    /// goes but the size and overall shape stay.
+    /// Trilinear field value at continuous voxel coordinates.
+    static func sample(_ F: UnsafePointer<Float>, _ g: SIMD3<Float>, nx: Int, ny: Int, nz: Int) -> Float {
+        let x = min(max(g.x, 0), Float(nx - 1)), y = min(max(g.y, 0), Float(ny - 1)), z = min(max(g.z, 0), Float(nz - 1))
+        let x0 = min(Int(x), nx - 2), y0 = min(Int(y), ny - 2), z0 = min(Int(z), nz - 2)
+        let tx = x - Float(x0), ty = y - Float(y0), tz = z - Float(z0)
+        func at(_ i: Int, _ j: Int, _ k: Int) -> Float { F[(i * ny + j) * nz + k] }
+        let c00 = at(x0, y0, z0) * (1 - tz) + at(x0, y0, z0 + 1) * tz
+        let c01 = at(x0, y0 + 1, z0) * (1 - tz) + at(x0, y0 + 1, z0 + 1) * tz
+        let c10 = at(x0 + 1, y0, z0) * (1 - tz) + at(x0 + 1, y0, z0 + 1) * tz
+        let c11 = at(x0 + 1, y0 + 1, z0) * (1 - tz) + at(x0 + 1, y0 + 1, z0 + 1) * tz
+        return ((c00 * (1 - ty) + c01 * ty) * (1 - tx) + (c10 * (1 - ty) + c11 * ty) * tx)
+    }
+
     /// Unit normals from the gradient of the field the mesh was extracted from (trilinear,
     /// central differences one voxel apart): smooth across triangles, like the live view's
     /// ray-cast shading. Where smoothing moved a vertex off the extracted surface the field no
@@ -871,15 +895,7 @@ enum MeshOps {
                              vertices: [SIMD3<Float>], extracted: [SIMD3<Float>], faceNormals: [SIMD3<Float>]) -> [SIMD3<Float>] {
         let org = SIMD3<Float>(origin), vs = Float(voxel)
         func sample(_ g: SIMD3<Float>) -> Float {
-            let x = min(max(g.x, 0), Float(nx - 1)), y = min(max(g.y, 0), Float(ny - 1)), z = min(max(g.z, 0), Float(nz - 1))
-            let x0 = min(Int(x), nx - 2), y0 = min(Int(y), ny - 2), z0 = min(Int(z), nz - 2)
-            let tx = x - Float(x0), ty = y - Float(y0), tz = z - Float(z0)
-            func at(_ i: Int, _ j: Int, _ k: Int) -> Float { F[(i * ny + j) * nz + k] }
-            let c00 = at(x0, y0, z0) * (1 - tz) + at(x0, y0, z0 + 1) * tz
-            let c01 = at(x0, y0 + 1, z0) * (1 - tz) + at(x0, y0 + 1, z0 + 1) * tz
-            let c10 = at(x0 + 1, y0, z0) * (1 - tz) + at(x0 + 1, y0, z0 + 1) * tz
-            let c11 = at(x0 + 1, y0 + 1, z0) * (1 - tz) + at(x0 + 1, y0 + 1, z0 + 1) * tz
-            return ((c00 * (1 - ty) + c01 * ty) * (1 - tx) + (c10 * (1 - ty) + c11 * ty) * tx)
+            MeshOps.sample(F, g, nx: nx, ny: ny, nz: nz)
         }
         let out = UnsafeMutableBufferPointer<SIMD3<Float>>.allocate(capacity: vertices.count)
         defer { out.deallocate() }

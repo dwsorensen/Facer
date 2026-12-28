@@ -20,17 +20,27 @@ final class SessionWriter {
     private var calibration: [String: Any]?
     private var depthSize = (width: 0, height: 0)
     private let io = DispatchQueue(label: "headscan.io", qos: .utility)
+    let keepRaw = UserDefaults.standard.bool(forKey: AppSettings.keepRawKey)
+    private var writeError: Error?
+    // Called on the fusion queue after finish has enqueued the manifest.
+    func waitForWrites() throws { try io.sync { if let error = writeError { throw error } } }
     private let ci = CIContext()
     private let depthScale: Float = 1e-4   // metres per count
     private let orientation: OrientationHint?
     private let gravityAtStart: SIMD3<Double>?
     private let maxDepth: Double
+    let trackingMode: TrackingMode
+    private let resolution: ScanResolution
+    private var colorSize = (width: 0, height: 0)
+    // Do not retain an unbounded queue of camera buffers if JPEG compression falls behind.
+    private let photoSlots = DispatchSemaphore(value: 3)
 
-    init(orientation: OrientationHint? = nil, gravityAtStart: SIMD3<Double>? = nil, maxDepth: Double = 0.8) throws {
+    init(orientation: OrientationHint? = nil, gravityAtStart: SIMD3<Double>? = nil, maxDepth: Double = 0.8, resolution: ScanResolution = .standard, trackingMode: TrackingMode = .gpt) throws {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyyMMdd-HHmmss"
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         root = docs.appendingPathComponent("Scans").appendingPathComponent(fmt.string(from: Date()))
+        guard !FileManager.default.fileExists(atPath: root.path) else { throw CocoaError(.fileWriteFileExists) }
         for sub in ["depth", "color"] {
             try FileManager.default.createDirectory(at: root.appendingPathComponent(sub),
                                                     withIntermediateDirectories: true)
@@ -38,6 +48,8 @@ final class SessionWriter {
         self.orientation = orientation
         self.gravityAtStart = gravityAtStart
         self.maxDepth = maxDepth
+        self.trackingMode = trackingMode
+        self.resolution = resolution
     }
 
     /// Called on the capture data queue. Copies what it needs and does file I/O on its own queue.
@@ -55,7 +67,13 @@ final class SessionWriter {
         let colorName = String(format: "color/%06d.jpg", i)
 
         var entry: [String: Any] = ["index": i, "t": time, "depth": depthName]
-        if color != nil { entry["color"] = colorName }
+        var ciImage: CIImage?
+        let slots = photoSlots
+        if let color, slots.wait(timeout: .now()) == .success {
+            colorSize = (CVPixelBufferGetWidth(color), CVPixelBufferGetHeight(color))
+            entry["color"] = colorName
+            ciImage = CIImage(cvPixelBuffer: color)
+        }
         if let m = motion {
             entry["gravity_device"] = [m.gravity.x, m.gravity.y, m.gravity.z]
             entry["attitude_device_wxyz"] = [m.quaternion.real, m.quaternion.imag.x, m.quaternion.imag.y, m.quaternion.imag.z]
@@ -64,18 +82,23 @@ final class SessionWriter {
         }
         frames.append(entry)
 
-        let ciImage = color.map { CIImage(cvPixelBuffer: $0) }
+        let quality = resolution.jpegQuality
+        let photo = ciImage
         let root = self.root
         let ci = self.ci
         io.async {
-            u16.withUnsafeBytes { raw in
-                try? Data(raw).write(to: root.appendingPathComponent(depthName))
-            }
-            if let img = ciImage,
-               let jpg = ci.jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                               options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.85]) {
-                try? jpg.write(to: root.appendingPathComponent(colorName))
-            }
+            defer { if photo != nil { slots.signal() } }
+            do {
+                try u16.withUnsafeBytes { raw in
+                    try Data(raw).write(to: root.appendingPathComponent(depthName))
+                }
+                if let img = photo {
+                    guard let jpg = ci.jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality])
+                    else { throw CocoaError(.fileWriteUnknown) }
+                    try jpg.write(to: root.appendingPathComponent(colorName))
+                }
+            } catch { self.writeError = error }
         }
     }
 
@@ -95,7 +118,11 @@ final class SessionWriter {
             "created": ISO8601DateFormatter().string(from: Date()),
             "device": SessionWriter.modelIdentifier(),
             "system": UIDevice.current.systemVersion,
+            "tracking_mode": trackingMode.rawValue,
             "scan_mode": "orbit",
+            "resolution": resolution.rawValue,
+            "color": ["width": colorSize.width, "height": colorSize.height, "jpeg_quality": resolution.jpegQuality],
+            "target_grid_mm": resolution.gridMM,
             "max_depth_m": maxDepth,   // the app's "exclude beyond" setting while recording
             "depth": ["width": depthSize.width, "height": depthSize.height, "scale_m": Double(depthScale),
                       "filtered": false, "orientation": "sensor-native"],
@@ -116,9 +143,10 @@ final class SessionWriter {
         io.async {
             do {
                 let data = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted])
-                try data.write(to: root.appendingPathComponent("session.json"))
-                completion(root, nil)
+                try data.write(to: root.appendingPathComponent("session.json"), options: .atomic)
+                completion(root, self.writeError)
             } catch {
+                self.writeError = error
                 completion(nil, error)
             }
         }

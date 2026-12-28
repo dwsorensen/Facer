@@ -12,6 +12,8 @@ extracts a closed, printable mesh.
 ```
 ios/Facer/           SwiftUI app "Facer" (XcodeGen spec in ios/project.yml; formerly HeadScan)
 ios/Fusion/          Metal port of the pipeline (fusion + meshing), used by the app and FacerFuse
+ios/Character/       talking character: face rig, lip sync, recording; used by the app and the Mac viewer
+mac/                 macOS scan viewer (XcodeGen spec in mac/project.yml), see mac/README.md
 ios/FacerFuse/       macOS CLI running ios/Fusion on a session, to compare with Python
 python/headscan/     reconstruction library
   session.py         session folder reader/writer (format: docs/FORMAT.md)

@@ -11,6 +11,7 @@ import Metal
 import simd
 
 struct FusionParams {
+    var trackingMode: TrackingMode = .claude
     var voxel = 0.0015                // 1.5 mm voxels
     /// Volume extent x (across), y (up), z (along frame 0's view), metres. The default is taller
     /// than wide so a neck cut low enough to keep the shoulders fits: 272 x 320 x 272 voxels.
@@ -51,6 +52,12 @@ struct FrameInfo {
     var ok: Bool
     var pairs: Int
     var rmsMetres: Double
+    var fused = false
+    var recovered = false
+    var lever = 0.0
+    var translation = 0.0
+    var support = 0.0
+    var overlap = 0.0
 }
 
 enum FusionError: Error, CustomStringConvertible {
@@ -118,6 +125,10 @@ final class FusionEngine {
     private var tPrev = matrix_identity_double4x4
     private var velocity = matrix_identity_double4x4
     private var lostRun = 0               // consecutive lost frames (loosens the gate)
+    private var orbit = OrbitTracker()
+    private var frameIndex = 0
+    var orbitDegrees: Double? { params.trackingMode == .gpt ? orbit.progress : nil }
+    func setTrackingMode(_ mode: TrackingMode) { params.trackingMode = mode }
     private var gyroGate = GyroGate()
     /// Frames the gyro check turned away (counted as lost).
     private(set) var gyroRejected = 0
@@ -139,28 +150,34 @@ final class FusionEngine {
         let n = (params.volumeSize / params.voxel).rounded(.toNearestOrAwayFromZero)
         dims = SIMD3(Int32(n.x), Int32(n.y), Int32(n.z))
         let nv = Int(dims.x) * Int(dims.y) * Int(dims.z)
-        func buf(_ bytes: Int) -> MTLBuffer { dev.makeBuffer(length: max(bytes, 16), options: .storageModeShared)! }
-        tsdf = buf(nv * 4)
-        weight = buf(nv * 4)
-
+        func buf(_ bytes: Int) throws -> MTLBuffer {
+            guard bytes <= dev.maxBufferLength,
+                  let buffer = dev.makeBuffer(length: max(bytes, 16), options: .storageModeShared)
+            else { throw FusionError.message("Insufficient GPU memory for this reconstruction grid.") }
+            return buffer
+        }
+        tsdf = try buf(nv * 4)
+        weight = try buf(nv * 4)
         let np = intrinsics.width * intrinsics.height
-        rawBuf = buf(np * 4); undistBuf = buf(np * 4); trackBuf = buf(np * 4); fuseBuf = buf(np * 4); smoothBuf = buf(np * 4)
-        edgeBuf = buf(np)
-        remapBuf = dev.makeBuffer(bytes: remap, length: remap.count * 4, options: .storageModeShared)!
+        rawBuf = try buf(np * 4); undistBuf = try buf(np * 4); trackBuf = try buf(np * 4); fuseBuf = try buf(np * 4); smoothBuf = try buf(np * 4)
+        edgeBuf = try buf(np)
+        guard let map = dev.makeBuffer(bytes: remap, length: remap.count * 4, options: .storageModeShared)
+        else { throw FusionError.message("Insufficient GPU memory for calibration.") }
+        remapBuf = map
         var s = 0.5
         for _ in 0..<params.iters.count {
             let k = intrinsics.scaled(s)
             let m = k.width * k.height
             levelIntr.append(k)
-            levelDepth.append(buf(m * 4))
-            levelV.append(buf(m * 16)); levelN.append(buf(m * 16))
-            modelV.append(buf(m * 16)); modelN.append(buf(m * 16))
+            levelDepth.append(try buf(m * 4))
+            levelV.append(try buf(m * 16)); levelN.append(try buf(m * 16))
+            modelV.append(try buf(m * 16)); modelN.append(try buf(m * 16))
             s *= 0.5
         }
         let maxGroups = (levelIntr[0].width * levelIntr[0].height + 127) / 128
-        partialBuf = buf(maxGroups * 29 * 4)
+        partialBuf = try buf(maxGroups * 32 * 4)
         let m0 = levelIntr[0].width * levelIntr[0].height
-        previewV = buf(m0 * 16); previewN = buf(m0 * 16); previewRGBA = buf(m0 * 4)
+        previewV = try buf(m0 * 16); previewN = try buf(m0 * 16); previewRGBA = try buf(m0 * 4)
         reset()
     }
 
@@ -174,9 +191,12 @@ final class FusionEngine {
             }
         }
         poses = []; infos = []
+        sawBack = false
         lostRun = 0
         velocity = matrix_identity_double4x4
         tPrev = matrix_identity_double4x4
+        orbit = OrbitTracker()
+        frameIndex = 0
         gyroGate.reset()
         gyroRejected = 0
     }
@@ -319,9 +339,12 @@ final class FusionEngine {
         }
     }
 
-    private func encodeIntegrate(_ cb: MTLCommandBuffer, pose T: simd_double4x4) {
+    private var sawBack = false
+
+    private func encodeIntegrate(_ cb: MTLCommandBuffer, pose T: simd_double4x4, revisiting: Bool = false) {
         var cw = poseGPU(T.inverse)
         var vp = volGPU
+        vp.dims.w = params.trackingMode == .gpt ? 2 : (revisiting ? 1 : 0)
         var kg = intr.gpu
         encode(cb, "integrate", (Int(dims.z), Int(dims.y), 1)) { e in
             e.setBuffer(tsdf, offset: 0, index: 0); e.setBuffer(weight, offset: 0, index: 1)
@@ -357,16 +380,16 @@ final class FusionEngine {
                                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             e.endEncoding()
         }
-        let p = partialBuf.contents().bindMemory(to: Float.self, capacity: groups * 29)
-        var acc = [Double](repeating: 0, count: 29)
-        for g in 0..<groups { for c in 0..<29 { acc[c] += Double(p[g * 29 + c]) } }
+        let p = partialBuf.contents().bindMemory(to: Float.self, capacity: groups * 32)
+        var acc = [Double](repeating: 0, count: 32)
+        for g in 0..<groups { for c in 0..<32 { acc[c] += Double(p[g * 32 + c]) } }
         return acc
     }
 
     // MARK: - public API
 
     /// Start a reconstruction from the first frame: world frame from gravity, volume placement.
-    func begin(depth raw: [Float], gravityCamera g: SIMD3<Double>?, gyro: GyroSample? = nil) throws {
+    func begin(depth raw: [Float], gravityCamera g: SIMD3<Double>?, gyro: GyroSample? = nil, time: Double? = nil) throws {
         reset()
         run { cb in encodePrepare(cb, raw: raw) }
         let T0 = FusionMath.gravityAlignedFrame(g ?? SIMD3(0, 1, 0))
@@ -384,7 +407,7 @@ final class FusionEngine {
                 xs.append(p.x); ys.append(p.y); zs.append(p.z)
             }
         }
-        guard !xs.isEmpty else { throw FusionError.emptyFirstFrame }
+        guard xs.count >= (params.trackingMode == .gpt ? max(500, intr.width * intr.height / 100) : 1) else { throw FusionError.emptyFirstFrame }
         let c = SIMD3(FusionMath.median(xs), FusionMath.median(ys), FusionMath.median(zs) + params.headCenterOffset)
         let top = FusionMath.percentile(ys, 99.5)
         let half = params.volumeSize / 2
@@ -394,7 +417,10 @@ final class FusionEngine {
         up = SIMD3(0, 1, 0)
         run { cb in encodeIntegrate(cb, pose: T0) }
         poses = [T0]
-        infos = [FrameInfo(ok: true, pairs: 0, rmsMetres: 0)]
+        infos = [FrameInfo(ok: true, pairs: 0, rmsMetres: 0, fused: true)]
+        if params.trackingMode == .gpt {
+            orbit.accept(.init(pose: T0, gyro: gyro, time: time ?? gyro?.t, index: 0), pivot: pivot, info: infos[0])
+        }
         tPrev = T0
         velocity = matrix_identity_double4x4
         gyroGate.accept(FusionMath.rotation(T0), gyro)
@@ -402,7 +428,7 @@ final class FusionEngine {
 
     /// Point-to-plane ICP of the prepared frame (encodePrepare + encodePyramid) against the
     /// model ray-cast from modelPose (encodeRaycast), coarse to fine.
-    private func icp(from initial: simd_double4x4, modelPose: simd_double4x4, distThr: [Double]) -> (simd_double4x4, FrameInfo) {
+    private func icp(from initial: simd_double4x4, modelPose: simd_double4x4, distThr: [Double], inertial: Bool = false) -> (simd_double4x4, FrameInfo) {
         var T = initial
         let modelCW = modelPose.inverse
         var info = FrameInfo(ok: true, pairs: 0, rmsMetres: 0)
@@ -420,6 +446,14 @@ final class FusionEngine {
                 var c = 0
                 for i in 0..<6 { for j in i..<6 { A[i * 6 + j] = acc[c] / s2; A[j * 6 + i] = acc[c] / s2; c += 1 } }
                 for i in 0..<6 { b[i] = acc[21 + i] / s2 }
+                var surface: SurfaceInformation?
+                if params.trackingMode == .gpt {
+                    let weight = acc[29] / s2
+                    let metrics = SurfaceInformation(A, weight: weight)
+                    metrics.constrain(&A, &b, weight: weight, rotation: FusionMath.rotation(T),
+                                      target: FusionMath.rotation(initial), inertial: inertial)
+                    surface = metrics
+                }
                 let tr = (0..<6).reduce(0.0) { $0 + A[$1 * 6 + $1] }
                 for i in 0..<6 { A[i * 6 + i] += 1e-6 * tr / 6 }
                 guard let xi = FusionMath.solve6(A, b.map { -$0 }) else {
@@ -431,6 +465,15 @@ final class FusionEngine {
                 let t = dR * (FusionMath.translation(T) - trackPivot) + trackPivot + SIMD3(xi[3], xi[4], xi[5])
                 T = FusionMath.pose(R, t)
                 info = FrameInfo(ok: true, pairs: Int(n), rmsMetres: (acc[27] / n).squareRoot())
+                if let surface {
+                    info.lever = surface.lever
+                    info.translation = surface.translation
+                    info.support = acc[29]
+                    info.overlap = n / max(1, acc[30])
+                    info.rmsMetres = sqrt(acc[31] / max(1, acc[29]))
+                    if simd_length(SIMD3(xi[0], xi[1], xi[2])) < 0.00012 &&
+                        simd_length(SIMD3(xi[3], xi[4], xi[5])) < 0.000015 { break }
+                }
                 if simd_length(SIMD3(xi[0], xi[1], xi[2])) < 1e-6 && simd_length(SIMD3(xi[3], xi[4], xi[5])) < 1e-6 { break }
             }
         }
@@ -450,6 +493,13 @@ final class FusionEngine {
         roi = SIMD4(centre.x, centre.y, centre.z, radius)
         defer { roi = .zero }
         var (T, info) = icp(from: pose, modelPose: pose, distThr: distThr)
+        if params.trackingMode == .gpt {
+            // The source pose is a prior from the complete first pass. Don't
+            // slide far around the crown just to improve a local residual.
+            let angle = GyroGate.angleDeg(FusionMath.rotation(T).transpose * FusionMath.rotation(pose))
+            info.ok = info.ok && info.support >= 120 && info.translation > 0.002
+                && angle < (info.lever < 0.006 ? 2 : 5) && info.rmsMetres <= params.maxFuseRms
+        }
         if info.ok && !plausible(T, pose, centre) { info.ok = false }
         return (info.ok ? T : pose, info)
     }
@@ -478,7 +528,10 @@ final class FusionEngine {
     /// `gyro`: the frame's gyro attitude; a tracked rotation that disagrees with it (GyroGate)
     /// counts as lost.
     @discardableResult
-    func add(depth raw: [Float], gap: Int = 1, gyro: GyroSample? = nil) -> FrameInfo {
+    func add(depth raw: [Float], gap: Int = 1, gyro: GyroSample? = nil, time: Double? = nil) -> FrameInfo {
+        if params.trackingMode == .gpt {
+            return trackOrbit(raw, gap: gap, gyro: gyro, time: time ?? gyro?.t)
+        }
         let tPred = velocity * tPrev
         run { cb in
             encodePrepare(cb, raw: raw)
@@ -500,11 +553,70 @@ final class FusionEngine {
             T = tPrev
             velocity = matrix_identity_double4x4
         } else {
-            if info.rmsMetres <= params.maxFuseRms { run { cb in encodeIntegrate(cb, pose: T) } }
+            if info.rmsMetres <= params.maxFuseRms {
+                info.fused = true
+                // A return to the face after scanning the back is prone to drift.
+                // During the initial sweep, keep averaging away sensor noise.
+                let facing = simd_dot(poses[0].columns.2, T.columns.2)
+                if facing < -0.5 { sawBack = true }
+                run { cb in encodeIntegrate(cb, pose: T, revisiting: sawBack && facing > 0) }
+            }
             velocity = T * tPrev.inverse
         }
         tPrev = T
         poses.append(T)
+        infos.append(info)
+        return info
+    }
+
+    private func trackOrbit(_ raw: [Float], gap: Int, gyro: GyroSample?, time: Double?) -> FrameInfo {
+        frameIndex += max(1, gap)
+        let seed = orbit.prediction(gyro: gyro, time: time, index: frameIndex, pivot: pivot, lost: lostRun)
+        trackPivot = pivot
+        roi = SIMD4(pivot.x, pivot.y, pivot.z, -0.135)
+        defer { roi = .zero }
+        run { cb in
+            encodePrepare(cb, raw: raw)
+            encodePyramid(cb)
+            encodeRaycast(cb, pose: seed.pose)
+        }
+        func align(_ start: simd_double4x4, inertial: Bool, retry: Bool) -> (simd_double4x4, FrameInfo) {
+            var (pose, fit) = icp(from: start, modelPose: start, distThr: params.distThr, inertial: inertial)
+            let recovering = retry || lostRun >= 3
+            fit.ok = orbit.reliable(fit, inertial: inertial, recovering: recovering)
+                && plausible(pose, start, pivot, slack: recovering ? 1.5 : Double(min(2, max(1, gap + lostRun))))
+            if fit.ok && !gyroGate.consistent(FusionMath.rotation(pose), gyro) {
+                fit.ok = false
+                gyroRejected += 1
+            }
+            fit.recovered = fit.ok && recovering
+            return (pose, fit)
+        }
+        var (pose, info) = align(seed.pose, inertial: seed.inertial, retry: false)
+        // Reframing can rotate about the handset instead of the head. Test
+        // this independent seed before losing overlap with the last good view.
+        if !info.ok, seed.inertial, lostRun < 3 {
+            let fixed = FusionMath.pose(FusionMath.rotation(seed.pose), FusionMath.translation(tPrev))
+            run { encodeRaycast($0, pose: fixed) }
+            (pose, info) = align(fixed, inertial: true, retry: false)
+        }
+        if !info.ok, lostRun >= 2, lostRun % 3 == 2, let key = orbit.recovery(gyro: gyro, pivot: pivot) {
+            run { encodeRaycast($0, pose: key) }
+            (pose, info) = align(key, inertial: true, retry: true)
+        }
+        if info.ok {
+            // Require another good frame before writing a recovered viewpoint.
+            info.fused = !info.recovered && info.rmsMetres <= params.maxFuseRms &&
+                info.overlap > 0.20 && (info.lever > 0.003 || seed.inertial)
+            if info.fused { run { encodeIntegrate($0, pose: pose) } }
+            gyroGate.accept(FusionMath.rotation(pose), gyro)
+            orbit.accept(.init(pose: pose, gyro: gyro, time: time, index: frameIndex), pivot: pivot, info: info)
+            tPrev = pose
+            lostRun = 0
+        } else {
+            lostRun += 1
+        }
+        poses.append(tPrev)
         infos.append(info)
         return info
     }

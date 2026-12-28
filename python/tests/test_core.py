@@ -16,6 +16,16 @@ from headscan.tsdf import TSDFVolume  # noqa: E402
 K = Intrinsics(300.0, 300.0, 159.5, 119.5, 320, 240)
 
 
+def test_repeat_pass_protects_stable_surface():
+    from headscan.tsdf import _agreement
+
+    assert _agreement(0.0, 10, 1.0) == 1.0  # still learning
+    assert _agreement(1.0, 64, 0.0) == 1.0  # empty space
+    assert _agreement(0.0, 64, 0.0) == 1.0  # consistent measurement
+    assert _agreement(0.0, 64, 0.5) < 0.2  # 3 mm disagreement at 6 mm truncation
+    assert _agreement(0.0, 64, 1.0) < 0.05  # free-space carving
+
+
 def sphere_depth(T_wc, center, radius, intr=K):
     """z-depth of a sphere seen from pose T_wc (analytic ray-sphere intersection)."""
     u, v = np.meshgrid(np.arange(intr.width), np.arange(intr.height))

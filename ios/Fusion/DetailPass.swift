@@ -43,14 +43,28 @@ enum DetailPass {
     /// (poses[i], tracked[i] for frame frameIds[i]): each frame takes the nearest tracked frame's
     /// pose (the earlier one on a tie); frames more than `maxGap` from any are left out (ok false).
     static func sessionPoses(count: Int, frameIds: [Int], poses: [simd_double4x4], tracked: [Bool],
-                             maxGap: Int = 3) -> (poses: [simd_double4x4], ok: [Bool])? {
+                             maxGap: Int = 3, interpolate: Bool = false) -> (poses: [simd_double4x4], ok: [Bool])? {
         let t = frameIds.indices.filter { tracked[$0] }.sorted { frameIds[$0] < frameIds[$1] }
         guard !t.isEmpty else { return nil }
         var P: [simd_double4x4] = [], ok: [Bool] = []
         var j = 0
         for f in 0..<count {
             while j + 1 < t.count && abs(frameIds[t[j + 1]] - f) < abs(frameIds[t[j]] - f) { j += 1 }
-            P.append(poses[t[j]])
+            var pose = poses[t[j]]
+            // Interpolate only short, bracketed gaps. Never bridge tracking loss.
+            if interpolate && frameIds[t[j]] != f {
+                let lo = frameIds[t[j]] < f ? j : j - 1
+                if lo >= 0, lo + 1 < t.count {
+                    let a = t[lo], b = t[lo+1], span = frameIds[b] - frameIds[a]
+                    if span > 0 && span <= maxGap + 1 {
+                        let u = Double(f - frameIds[a]) / Double(span)
+                        let q = simd_slerp(simd_quatd(poses[a]), simd_quatd(poses[b]), u)
+                        let p = (1-u) * FusionMath.translation(poses[a]) + u * FusionMath.translation(poses[b])
+                        pose = FusionMath.pose(simd_double3x3(q), p)
+                    }
+                }
+            }
+            P.append(pose)
             ok.append(abs(frameIds[t[j]] - f) <= maxGap)
         }
         return (P, ok)

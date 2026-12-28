@@ -1,13 +1,5 @@
 // The 3D model's SceneKit scene, shared by the app's viewer, its thumbnails and facerfuse's
 // offscreen check renders (so what is verified on the Mac is what the phone shows).
-//
-// Lighting, aimed at reading the shape from any side:
-//  * image-based light from a procedural "studio" (bright dome overhead, soft boxes all round
-//    the horizon, dark floor), so there is no unlit side however the model is turned;
-//  * a soft key light riding with the camera (upper left), with soft shadows for the nose,
-//    ears and chin;
-//  * screen-space ambient occlusion, which darkens creases (eyes, nostrils, ear folds).
-
 import CoreGraphics
 import Foundation
 import SceneKit
@@ -23,71 +15,93 @@ final class ModelScene {
     private var clay: SCNGeometry?
     private var tinted: SCNGeometry?
 
-    var coverage = false { didSet { node.geometry = coverage ? tinted : clay } }
+    private var painted: SCNGeometry?
+    var coverage = false { didSet { refresh() } }
+    private var photoVisible = false
+    private func refresh() { node.geometry = coverage ? tinted : (photoVisible ? painted : clay) }
+
+    func showPhoto(_ surface: PhotoPaint.Surface?) {
+        if painted == nil, let surface, let clay,
+           let positions = clay.sources(for: .vertex).first, positions.vectorCount == surface.colors.count {
+            let colors = surface.colors
+            let linear: [Float] = (0...255).map {
+                let c = Float($0)/255
+                return c <= 0.04045 ? c/12.92 : pow((c+0.055)/1.055, 2.4)
+            }
+            let rgba = colors.map { SIMD4<Float>(linear[Int($0.x)],linear[Int($0.y)],linear[Int($0.z)],1) }
+            let source = SCNGeometrySource(data: rgba.withUnsafeBytes { Data($0) }, semantic: .color,
+                                           vectorCount: colors.count, usesFloatComponents: true,
+                                           componentsPerVector: 4, bytesPerComponent: 4, dataOffset: 0, dataStride: 16)
+            var sources = [positions,source] + clay.sources(for: .normal)
+            let material = SCNMaterial()
+            material.lightingModel = .constant
+            material.diffuse.contents = CGColor(gray: 1, alpha: 1)
+            if let photo = surface.texture, surface.uv.count == colors.count {
+                sources.append(SCNGeometrySource(data: surface.uv.withUnsafeBytes { Data($0) }, semantic: .texcoord,
+                                                 vectorCount: colors.count, usesFloatComponents: true,
+                                                 componentsPerVector: 2, bytesPerComponent: 4, dataOffset: 0, dataStride: 8))
+                // A separate two-texel ramp carries blend weights. Vertex alpha
+                // would premultiply the multiview base and black out side views.
+                let blend = colors.map { SIMD2<Float>(0.25 + 0.5*Float($0.w)/255, 0.5) }
+                sources.append(SCNGeometrySource(data: blend.withUnsafeBytes { Data($0) }, semantic: .texcoord,
+                                                 vectorCount: colors.count, usesFloatComponents: true,
+                                                 componentsPerVector: 2, bytesPerComponent: 4, dataOffset: 0, dataStride: 8))
+                let ramp = Data([UInt8(0),0,0,255,255,255,255,255])
+                material.multiply.contents = CGImage(width: 2, height: 1, bitsPerComponent: 8, bitsPerPixel: 32,
+                    bytesPerRow: 8, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                    provider: CGDataProvider(data: ramp as CFData)!, decode: nil,
+                    shouldInterpolate: true, intent: .defaultIntent)
+                material.multiply.mappingChannel = 1
+                material.multiply.minificationFilter = .linear
+                material.multiply.magnificationFilter = .linear
+                material.emission.contents = photo
+                material.emission.mipFilter = .linear
+                material.blendMode = .replace
+                material.shaderModifiers = [.fragment: """
+                    #pragma body
+                    _output.color.rgb = mix(float3(_surface.diffuse.rgb), float3(_surface.emission.rgb), float(_surface.multiply.r));
+                    _output.color.a = 1.0;
+                    """]
+            }
+            let g = SCNGeometry(sources: sources, elements: clay.elements)
+            g.materials = [material]
+            painted = g
+        }
+        photoVisible = surface != nil && painted != nil
+        refresh()
+    }
 
     init(mesh: FusedMesh) {
-        scene.lightingEnvironment.contents = ModelScene.studio
-        scene.lightingEnvironment.intensity = 1.6
-        scene.background.contents = ModelScene.backdrop
+        scene.background.contents = CGColor(gray: 0, alpha: 1)
         scene.rootNode.addChildNode(node)
 
         let cam = SCNCamera()
         cam.zNear = 0.01
         cam.zFar = 10
         cam.fieldOfView = 35
-        cam.wantsHDR = true
-        cam.wantsExposureAdaptation = false
-        cam.exposureOffset = -0.2
-        cam.whitePoint = 1.6
-        cam.minimumExposure = -2
-        cam.maximumExposure = 2
-        cam.screenSpaceAmbientOcclusionIntensity = 1.4
-        cam.screenSpaceAmbientOcclusionRadius = 0.025      // metres
-        cam.screenSpaceAmbientOcclusionNormalThreshold = 0.3
-        cam.screenSpaceAmbientOcclusionDepthThreshold = 0.05
-        cam.screenSpaceAmbientOcclusionBias = 0.002
         cameraNode.camera = cam
         scene.rootNode.addChildNode(cameraNode)
-
-        // soft key from the upper left of the view, moving with the camera
-        let key = SCNNode()
-        let kl = SCNLight()
-        kl.type = .directional
-        kl.intensity = 900
-        kl.color = CGColor(red: 1, green: 0.97, blue: 0.92, alpha: 1)
-        kl.castsShadow = true
-        kl.shadowMode = .deferred
-        kl.shadowMapSize = CGSize(width: 2048, height: 2048)
-        kl.shadowSampleCount = 16
-        kl.shadowRadius = 6
-        kl.shadowColor = CGColor(gray: 0, alpha: 0.45)
-        kl.automaticallyAdjustsShadowProjection = true
-        key.light = kl
-        key.simdOrientation = simd_quatf(angle: 0.55, axis: SIMD3(0, 1, 0)) * simd_quatf(angle: -0.6, axis: SIMD3(1, 0, 0))
-        cameraNode.addChildNode(key)
-
-        // cool rim from behind-right, also with the camera, to separate the silhouette from the backdrop
-        let rim = SCNNode()
-        let rl = SCNLight()
-        rl.type = .directional
-        rl.intensity = 350
-        rl.color = CGColor(red: 0.85, green: 0.92, blue: 1, alpha: 1)
-        rim.light = rl
-        rim.simdOrientation = simd_quatf(angle: .pi * 0.8, axis: SIMD3(0, 1, 0)) * simd_quatf(angle: -0.3, axis: SIMD3(1, 0, 0))
-        cameraNode.addChildNode(rim)
-
         update(mesh: mesh, resetCamera: true)
     }
 
     /// Swap in a new mesh (after an edit). The camera stays where the user left it.
     func update(mesh: FusedMesh, resetCamera: Bool = false) {
         let (c, t) = ModelScene.geometries(mesh)
+        painted = nil
+        photoVisible = false
         clay = c
         tinted = t
         node.geometry = coverage ? t : c
         guard resetCamera else { return }
         var lo = SIMD3<Float>(repeating: .infinity), hi = SIMD3<Float>(repeating: -.infinity)
-        for p in mesh.vertices { lo = simd_min(lo, p); hi = simd_max(hi, p) }
+        // Sparse points at the edges of the capture volume should not frame the portrait.
+        for (p, weight) in zip(mesh.vertices, mesh.confidence) where weight >= 0.5 {
+            lo = simd_min(lo, p); hi = simd_max(hi, p)
+        }
+        if !lo.x.isFinite {
+            for p in mesh.vertices { lo = simd_min(lo, p); hi = simd_max(hi, p) }
+        }
         up = SIMD3<Float>(simd_normalize(mesh.up))
         let c0 = (lo + hi) / 2
         radius = simd_length(hi - lo) / 2
@@ -104,7 +118,7 @@ final class ModelScene {
         let side = simd_normalize(simd_cross(up, fwd0))
         let a = azimuth * .pi / 180, e = elevation * .pi / 180
         let dir = cos(e) * (cos(a) * fwd0 + sin(a) * side) + sin(e) * up
-        let d = distance ?? max(0.75, radius * 3.2)
+        let d = distance ?? min(0.76, max(0.58, radius * 2.3))
         let eye = target + dir * d
         cameraNode.simdPosition = eye
         // explicit basis: SCNNode.look(at:) does nothing for an exact half turn
@@ -152,78 +166,32 @@ final class ModelScene {
             let t = min(max((c - 0.25) / 0.5, 0), 1)
             return filled + (seen - filled) * t
         }
-        let clay = SCNGeometry(sources: [pos, nrm], elements: [element])
-        clay.materials = [material(CGColor(red: 0.80, green: 0.77, blue: 0.73, alpha: 1))]
+        var sources = [pos, nrm]
+        if mesh.isPreview {
+            let weights = mesh.confidence.map { SIMD4<Float>($0, $0, $0, 1) }
+            sources.append(source(weights, .color, components: 4))
+        }
+        let clay = SCNGeometry(sources: sources, elements: [element])
+        clay.materials = [material(coverage: false)]
         let tinted = SCNGeometry(sources: [pos, nrm, source(tint, .color, components: 4)], elements: [element])
-        tinted.materials = [material(CGColor(red: 1, green: 1, blue: 1, alpha: 1))]
+        tinted.materials = [material(coverage: true)]
         return (clay, tinted)
     }
 
-    private static func material(_ c: CGColor) -> SCNMaterial {
+    private static func material(coverage: Bool) -> SCNMaterial {
         let m = SCNMaterial()
-        m.lightingModel = .physicallyBased
-        m.diffuse.contents = c
-        m.roughness.contents = 0.62
-        m.metalness.contents = 0.0
+        m.lightingModel = .constant
+        m.diffuse.contents = CGColor(gray: 1, alpha: 1)
+        let shade = coverage ? """
+            float3 liveColor = float3(_surface.diffuse.rgb) * (0.10 + 0.90 * lam);
+            """ : FusionShaders.liveShading
+        m.shaderModifiers = [.fragment: """
+            #pragma body
+            float lam = saturate(dot(normalize(float3(_surface.normal)), normalize(float3(_surface.view))));
+            float seen = float(_surface.diffuse.r);
+            \(shade)
+            _output.color.rgb = liveColor;
+            """]
         return m
-    }
-
-    // MARK: procedural images
-
-    /// Equirectangular studio: bright soft dome, four soft boxes round the horizon at 45 degrees
-    /// up, a warm one more to the front, dark floor. Width 2:1, sRGB.
-    static let studio: CGImage = {
-        let w = 512, h = 256
-        var px = [UInt8](repeating: 255, count: w * h * 4)
-        func box(_ az: Double, _ el: Double, _ a: Double, _ e: Double, size: Double) -> Double {
-            let v1 = SIMD3(cos(el) * cos(az), sin(el), cos(el) * sin(az))
-            let v2 = SIMD3(cos(e) * cos(a), sin(e), cos(e) * sin(a))
-            let ang = acos(max(-1, min(1, simd_dot(v1, v2))))
-            return exp(-pow(ang / size, 2))
-        }
-        for y in 0..<h {
-            let el = (0.5 - (Double(y) + 0.5) / Double(h)) * .pi            // +pi/2 top
-            for x in 0..<w {
-                let az = (Double(x) + 0.5) / Double(w) * 2 * .pi
-                // dome: dark floor, mid horizon, bright top
-                let t = (sin(el) + 1) / 2
-                var r = 0.05 + 0.45 * pow(t, 1.6), g = r, b = r * 1.04
-                if el < 0 { r = 0.05 + 0.08 * (1 + sin(el)); g = r * 0.97; b = r * 0.94 }
-                for k in 0..<4 {
-                    let s = box(az, el, Double(k) * .pi / 2 + .pi / 4, 0.75, size: 0.45) * 1.2
-                    r += s; g += s; b += s
-                }
-                let warm = box(az, el, 1.5 * .pi, 0.5, size: 0.5) * 0.6
-                r += warm; g += warm * 0.9; b += warm * 0.75
-                let top = box(az, el, 0, .pi / 2, size: 0.6) * 0.8
-                r += top; g += top; b += top
-                let i = (y * w + x) * 4
-                px[i] = UInt8(min(255, r * 255)); px[i + 1] = UInt8(min(255, g * 255)); px[i + 2] = UInt8(min(255, b * 255))
-            }
-        }
-        return image(px, w, h)
-    }()
-
-    /// Backdrop: dark graphite, a little lighter in the middle (a soft vignette).
-    static let backdrop: CGImage = {
-        let w = 256, h = 256
-        var px = [UInt8](repeating: 255, count: w * h * 4)
-        for y in 0..<h {
-            for x in 0..<w {
-                let u = (Double(x) / Double(w) - 0.5) * 2, v = (Double(y) / Double(h) - 0.45) * 2
-                let l = 0.055 + 0.07 * max(0, 1 - (u * u + v * v) / 1.6)
-                let i = (y * w + x) * 4
-                px[i] = UInt8(l * 255); px[i + 1] = UInt8(l * 255); px[i + 2] = UInt8(min(255, l * 1.08 * 255))
-            }
-        }
-        return image(px, w, h)
-    }()
-
-    private static func image(_ px: [UInt8], _ w: Int, _ h: Int) -> CGImage {
-        let data = Data(px) as CFData
-        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
-                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                       provider: CGDataProvider(data: data)!, decode: nil, shouldInterpolate: true, intent: .defaultIntent)!
     }
 }

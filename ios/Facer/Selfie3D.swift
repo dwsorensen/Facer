@@ -4,9 +4,17 @@
 
 import AVFoundation
 import SceneKit
-import UIKit
+import ImageIO
 import SwiftUI
 import simd
+#if os(iOS)
+import UIKit
+#else
+struct DepthDisplay {
+    var angle: Int
+    var mirrored: Bool
+}
+#endif
 
 /// One depth frame plus its colour and intrinsics, copied out of the capture buffers.
 struct DepthSnapshot {
@@ -18,6 +26,7 @@ struct DepthSnapshot {
     var intrinsicsAreGuessed: Bool
     var display: DepthDisplay
 
+    #if os(iOS)
     static func make(depth: AVDepthData, color: CVPixelBuffer?, display: DepthDisplay) -> DepthSnapshot? {
         let map = depth.depthDataMap
         CVPixelBufferLockBaseAddress(map, .readOnly)
@@ -66,6 +75,7 @@ struct DepthSnapshot {
         return DepthSnapshot(width: w, height: h, depth: d, bgra: bgra, fx: fx, fy: fy, cx: cx, cy: cy,
                              intrinsicsAreGuessed: guessed, display: display)
     }
+    #endif
 }
 
 extension DepthSnapshot {
@@ -77,8 +87,9 @@ extension DepthSnapshot {
               let intr = meta["intrinsics"] as? [String: Any],
               let depthInfo = meta["depth"] as? [String: Any] else { return nil }
         func num(_ d: [String: Any], _ k: String) -> Double? { (d[k] as? NSNumber)?.doubleValue }
-        guard let w = num(depthInfo, "width").map(Int.init), let h = num(depthInfo, "height").map(Int.init),
-              let fx = num(intr, "fx"), let fy = num(intr, "fy"), let cx = num(intr, "cx"), let cy = num(intr, "cy")
+        guard let w = (depthInfo["width"] as? NSNumber)?.intValue, let h = (depthInfo["height"] as? NSNumber)?.intValue,
+              (2...4096).contains(w), (2...4096).contains(h),
+              let fx = num(intr, "fx"), let fy = num(intr, "fy"), fx > 0, fy > 0, let cx = num(intr, "cx"), let cy = num(intr, "cy")
         else { return nil }
         let scale = Float(num(depthInfo, "scale_m") ?? 1e-4)
         let fr = frames[min(max(index ?? frames.count / 2, 0), frames.count - 1)]
@@ -91,7 +102,8 @@ extension DepthSnapshot {
         }
         var bgra: [UInt8]?
         if let colorName = fr["color"] as? String,
-           let img = UIImage(contentsOfFile: url.appendingPathComponent(colorName).path)?.cgImage {
+           let source = CGImageSourceCreateWithURL(url.appendingPathComponent(colorName) as CFURL, nil),
+           let img = CGImageSourceCreateImageAtIndex(source, 0, nil) {
             var out = [UInt8](repeating: 0, count: w * h * 4)
             let ok: Bool = out.withUnsafeMutableBytes { buf in
                 guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
@@ -249,6 +261,7 @@ struct SelfieMesh {
     }
 }
 
+#if os(iOS)
 // MARK: - viewer
 
 struct SelfieView: View {
@@ -398,3 +411,4 @@ struct SelfieSceneView: UIViewRepresentable {
         c.node?.geometry = showColor ? c.colorGeometry : c.clayGeometry
     }
 }
+#endif

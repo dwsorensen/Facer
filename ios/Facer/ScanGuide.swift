@@ -7,7 +7,7 @@
 //   * progress:  a success buzz at the end of each loop; the ring under the shutter fills
 //
 // The operator walks around a seated subject, phone in portrait, screen to the subject.
-// Progress comes from the phone's net rotation about the vertical (gyro).
+// GPT counts fused camera travel around the head. Claude uses phone yaw.
 
 import UIKit
 import simd
@@ -42,16 +42,21 @@ final class ScanGuide {
     }
 
     /// Called for every depth frame (capture queue). `time` in seconds.
-    func update(distance: Float, validFraction: Float, motion: MotionSample?, time: Double) {
+    func update(distance: Float, validFraction: Float, motion: MotionSample?, time: Double, gyroProgress: Bool = true) {
         guard active else { return }
         if !distance.isFinite || validFraction < 0.03 { buzz(key: "lost", every: 1.5, time: time) }
 
-        guard let m = motion else { return }
+        guard gyroProgress, let m = motion else { return }
         // Progress = net rotation about the vertical since the start, from the gyro projected
         // on gravity (MotionRecorder.yawDegrees). Going once around the head turns the phone
         // 360 degrees. Hand wobble back and forth cancels instead of adding up.
         if yawStart == nil { yawStart = m.yawDegrees }
-        progressDegrees = abs(m.yawDegrees - (yawStart ?? m.yawDegrees))
+        updateProgress(abs(m.yawDegrees - (yawStart ?? m.yawDegrees)))
+    }
+
+    func updateProgress(_ degrees: Double) {
+        guard active else { return }
+        progressDegrees = degrees
         if progressDegrees - lastTickDegrees >= 10 {
             lastTickDegrees = progressDegrees
             DispatchQueue.main.async { self.tick.impactOccurred() }

@@ -6,6 +6,15 @@
 // the iOS app and the macOS command-line tool without a bundled .metallib.
 
 enum FusionShaders {
+    // Both renderers provide the view-normal cosine (lam) and coverage (seen).
+    // SceneKit converts linear RGB to display colour, the compute kernel does it explicitly.
+    static let liveShading = """
+    float3 clay = float3(0.80f, 0.78f, 0.75f);
+    float3 fresh = float3(0.25f, 0.55f, 1.00f);
+    float3 base = mix(fresh, clay, seen);
+    float3 liveColor = base * (0.10f + 0.90f * lam) + 0.18f * pow(lam, 30.0f);
+    """
+
     static let source = #"""
 #include <metal_stdlib>
 using namespace metal;
@@ -148,6 +157,23 @@ kernel void vertex_normal(device const float* D [[buffer(0)]], device float4* V 
 // Layout: index (i, j, k) -> (i * ny + j) * nz + k, i.e. numpy C order of tsdf[i, j, k].
 // One thread per (k, j) column, looping over i, so neighbouring threads touch neighbouring memory.
 
+// Later passes around the head can be offset by several millimetres. Protect a
+// well-supported surface from inconsistent samples, including free-space carving.
+// Leave empty space and newly observed regions free to accumulate normally.
+inline float agreement(float field, float weight, float sample) {
+    float stable = smoothstep(20.0f, 44.0f, weight) * (1.0f - smoothstep(0.55f, 0.95f, abs(field)));
+    float residual = (sample - field) / 0.22f;
+    return mix(1.0f, 1.0f / (1.0f + residual * residual), stable);
+}
+
+// Do not let a grazing view or a small pose error erase a previously
+// supported surface. Keep empty voxels and newly observed regions responsive.
+inline float robustAgreement(float field, float weight, float sample) {
+    float stable = smoothstep(6.0f, 18.0f, weight) * (1.0f - smoothstep(0.45f, 0.95f, abs(field)));
+    float residual = (sample - field) / 0.32f;
+    return mix(1.0f, 1.0f / (1.0f + residual * residual), stable);
+}
+
 kernel void integrate(device float* tsdf [[buffer(0)]], device float* wgt [[buffer(1)]],
                       device const float* depth [[buffer(2)]], constant Intr& k [[buffer(3)]],
                       constant Pose& cw [[buffer(4)]], constant VolP& vp [[buffer(5)]],
@@ -182,8 +208,11 @@ kernel void integrate(device float* tsdf [[buffer(0)]], device float* wgt [[buff
         if (d < 0.0f) {                       // free space out to -d
             if (c.z < -d) {
                 float W = wgt[idx];
-                tsdf[idx] = (tsdf[idx] * W + wfree) / (W + wfree);
-                wgt[idx] = min(W + wfree, wmax);
+                float wt = wfree;
+                if (vp.dims.w == 2) wt *= robustAgreement(tsdf[idx], W, 1.0f);
+                else if (vp.dims.w) wt *= agreement(tsdf[idx], W, 1.0f);
+                tsdf[idx] = (tsdf[idx] * W + wt) / (W + wt);
+                wgt[idx] = min(W + wt, wmax);
             }
             continue;
         }
@@ -211,6 +240,7 @@ kernel void integrate(device float* tsdf [[buffer(0)]], device float* wgt [[buff
                         if (ln > 0.0f) {
                             float cosi = abs(dot(nn, float3(ax, ay, 1.0f))) / (ln * sqrt(ax * ax + ay * ay + 1.0f));
                             wfac = max(cosi, 0.1f);
+                            if (vp.dims.w == 2) wfac *= max(0.15f, cosi);
                         }
                         wfac *= clamp((fopt.w / d) * (fopt.w / d), 0.25f, 2.0f);
                     }
@@ -224,6 +254,8 @@ kernel void integrate(device float* tsdf [[buffer(0)]], device float* wgt [[buff
         float wt = wobs * wfac;
         if (val > 1.0f) { val = 1.0f; wt = wfree; }
         float W = wgt[idx];
+        if (vp.dims.w == 2) wt *= robustAgreement(tsdf[idx], W, val);
+        else if (vp.dims.w) wt *= agreement(tsdf[idx], W, val);
         tsdf[idx] = (tsdf[idx] * W + val * wt) / (W + wt);
         wgt[idx] = min(W + wt, wmax);
     }
@@ -291,7 +323,7 @@ kernel void raycast(device const float* tsdf [[buffer(0)]], device const float* 
 
 // ---------------------------------------------------------------- ICP sums (icp.py _accumulate)
 // Per pixel: pair, weight, Jacobian; then a threadgroup tree reduction of 29 sums
-// (21 upper-triangle of J J^T, 6 of J r, sum r^2, count). The CPU adds the partials in double.
+// (21 upper-triangle of J J^T, 6 of J r, sum r^2, count, weight, valid, weighted r^2). The CPU adds the partials in double.
 
 #define TG 128
 kernel void icp_accumulate(device const float4* Vc [[buffer(0)]], device const float4* Nc [[buffer(1)]],
@@ -301,15 +333,16 @@ kernel void icp_accumulate(device const float4* Vc [[buffer(0)]], device const f
                            device float* partial [[buffer(8)]],
                            uint gid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
                            uint tg [[threadgroup_position_in_grid]]) {
-    threadgroup float sh[29 * TG];
-    float vals[29];
-    for (int c = 0; c < 29; c++) vals[c] = 0.0f;
+    threadgroup float sh[32 * TG];
+    float vals[32];
+    for (int c = 0; c < 32; c++) vals[c] = 0.0f;
     if (gid < uint(ip.n)) {
         float4 vc = Vc[gid], nc = Nc[gid];
         bool ok = vc.z > 0.0f && !(nc.x == 0.0f && nc.y == 0.0f && nc.z == 0.0f);
         float3 p = float3(0.0f), nw = float3(0.0f), mp = float3(0.0f), mn = float3(0.0f);
         if (ok) {
             p = xform(T, vc.xyz);
+            vals[30] = 1.0f;
             nw = rot(T, nc.xyz);
             float3 c = xform(model_cw, p);
             ok = c.z > 0.05f;
@@ -333,6 +366,14 @@ kernel void icp_accumulate(device const float4* Vc [[buffer(0)]], device const f
                 float ar = fabs(r);
                 float wt = ar <= ip.huber ? 1.0f : ip.huber / ar;
                 float3 a = p - ip.pivot.xyz;
+                // Negative radius selects soft head weighting. Keep some torso
+                // support in sparse hair views, with limited rotational leverage.
+                if (ip.roi.w < 0.0f) {
+                    float distance = length(a);
+                    wt *= mix(1.0f, 0.06f, smoothstep(-ip.roi.w, 0.21f, distance));
+                }
+                vals[29] = wt;
+                vals[31] = wt * r * r;
                 float J[6] = { a.y * mn.z - a.z * mn.y, a.z * mn.x - a.x * mn.z, a.x * mn.y - a.y * mn.x,
                                mn.x, mn.y, mn.z };
                 int c = 0;
@@ -343,13 +384,13 @@ kernel void icp_accumulate(device const float4* Vc [[buffer(0)]], device const f
             }
         }
     }
-    for (int c = 0; c < 29; c++) sh[c * TG + lid] = vals[c];
+    for (int c = 0; c < 32; c++) sh[c * TG + lid] = vals[c];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = TG / 2; s > 0; s >>= 1) {
-        if (lid < s) for (int c = 0; c < 29; c++) sh[c * TG + lid] += sh[c * TG + lid + s];
+        if (lid < s) for (int c = 0; c < 32; c++) sh[c * TG + lid] += sh[c * TG + lid + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (lid == 0) for (int c = 0; c < 29; c++) partial[tg * 29 + c] = sh[c * TG];
+    if (lid == 0) for (int c = 0; c < 32; c++) partial[tg * 32 + c] = sh[c * TG];
 }
 
 // ---------------------------------------------------------------- closed field (mesh.closed_field)
@@ -732,10 +773,8 @@ kernel void shade(device const float4* V [[buffer(0)]], device const float4* N [
     float3 gp = (p.xyz - vp.origin_voxel.xyz) / vp.origin_voxel.w - 0.5f;
     float w = trilinear(wgt, gp, vp.dims.xyz);
     float seen = clamp((w - 1.0f) / 10.0f, 0.0f, 1.0f);
-    float3 clay = float3(0.80f, 0.78f, 0.75f);
-    float3 fresh = float3(0.25f, 0.55f, 1.00f);
-    float3 base = mix(fresh, clay, seen);
-    float3 c = base * (0.10f + 0.90f * lam) + 0.18f * pow(lam, 30.0f);
+    \#(liveShading)
+    float3 c = liveColor;
     c = pow(clamp(c, 0.0f, 1.0f), float3(1.0f / 2.2f));
     uint r = uint(c.x * 255.0f + 0.5f), gg = uint(c.y * 255.0f + 0.5f), b = uint(c.z * 255.0f + 0.5f);
     out[i] = r | (gg << 8) | (b << 16) | 0xFF000000u;

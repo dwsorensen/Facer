@@ -5,9 +5,8 @@
 //
 // Threads: push() is called on the capture data queue, everything else runs on one serial
 // fusion queue. If the GPU falls more than `maxBacklog` frames behind, frames are skipped for
-// the live model (the saved session still has every frame; Rebuild uses them all).
-// After the live model is saved, the detail pass (ModelBuilder.refine) re-registers every saved
-// frame to it and fuses them again on a finer grid; the viewer shows the live model meanwhile.
+// the live model (the saved session still has every frame; Regenerate Model uses them all).
+// Save this exact volume once. Only an explicit edit or regeneration can replace it.
 
 import AVFoundation
 import CoreGraphics
@@ -18,9 +17,11 @@ final class LiveFusion {
     struct Frame {
         var image: CGImage?
         var tracking: Bool
+        var integrating: Bool
     }
 
     /// Called on the fusion queue with each new view of the model.
+    var onOrbit: ((Double) -> Void)?
     var onFrame: ((Frame) -> Void)?
     var maxBacklog = 3
 
@@ -30,11 +31,14 @@ final class LiveFusion {
     private var skipped = 0          // lock
     // fusion queue only
     private var engine: FusionEngine?
+    private var mode = TrackingMode.gpt
+    private var depthLimit = 0.8
     private var key = ""
     private var started = false
     private var lostRun = 0
     private var startTime = Date()
-    private var frameIds: [Int] = []     // session frame of each of the engine's poses
+    private var frameIDs = [Int]()
+    private var lastFrame: Int?
 
     /// Build the engine (shaders, ~280 MB of volume) for this calibration ahead of the first
     /// recording. Cheap to call again: it only rebuilds if the calibration changed.
@@ -53,27 +57,34 @@ final class LiveFusion {
         }
         queue.async {
             guard self.key != k else { return }
+            self.engine = nil
             let fi = FusionIntrinsics(fx: fx, fy: fy, cx: cx, cy: cy, width: width, height: height)
             self.engine = try? FusionEngine(intrinsics: fi, remap: remap ?? (0..<(width * height)).map { Int32($0) })
+            self.engine?.setTrackingMode(self.mode)
+            self.engine?.setMaxDepth(self.depthLimit)
             self.key = self.engine == nil ? "" : k
         }
     }
 
     /// Start a new model (call when recording starts).
-    func begin(maxDepth: Double) {
+    func begin(maxDepth: Double, mode: TrackingMode) {
         lock.withLock { skipped = 0 }
         queue.async {
             self.started = false
-            self.frameIds = []
+            self.lastFrame = nil
+            self.frameIDs.removeAll()
             self.lostRun = 0
             self.startTime = Date()
+            self.mode = mode
+            self.depthLimit = maxDepth
+            self.engine?.setTrackingMode(mode)
             self.engine?.setMaxDepth(maxDepth)
         }
     }
 
     /// One depth frame (DepthFloat32, sensor orientation) with gravity in camera axes; `frame`:
     /// its index in the saved session; `gyro`: its attitude in camera axes (FusionEngine.add).
-    func push(_ map: CVPixelBuffer, frame: Int, gravityCamera: SIMD3<Double>?, gyro: GyroSample?, display: DepthDisplay) {
+    func push(_ map: CVPixelBuffer, frame: Int, gravityCamera: SIMD3<Double>?, gyro: GyroSample?, time: Double, display: DepthDisplay) {
         let ok = lock.withLock { () -> Bool in
             if backlog >= maxBacklog { skipped += 1; return false }
             backlog += 1
@@ -87,47 +98,68 @@ final class LiveFusion {
             var tracking = true
             if !self.started {
                 // waits for a frame with something in it
-                guard (try? eng.begin(depth: depth, gravityCamera: gravityCamera, gyro: gyro)) != nil else { return }
+                guard (try? eng.begin(depth: depth, gravityCamera: gravityCamera, gyro: gyro, time: time)) != nil else { return }
                 self.started = true
             } else {
-                tracking = eng.add(depth: depth, gap: frame - (self.frameIds.last ?? frame - 1), gyro: gyro).ok
+                tracking = eng.add(depth: depth, gap: frame - (self.lastFrame ?? frame - 1), gyro: gyro, time: time).ok
                 self.lostRun = tracking ? 0 : self.lostRun + 1
             }
-            self.frameIds.append(frame)
+            if let degrees = eng.orbitDegrees { self.onOrbit?(degrees) }
+            self.frameIDs.append(frame)
+            self.lastFrame = frame
             // draw only when caught up: the view can lag, the fusion shouldn't
             let behind = self.lock.withLock { self.backlog > 1 }
             guard !behind, let onFrame = self.onFrame else { return }
             let (w, h) = eng.previewSize
             let img = DepthColormap.oriented(eng.renderPreview(pose: eng.currentPose), w: w, h: h, display: display)
-            onFrame(Frame(image: img, tracking: self.lostRun < 3))
+            onFrame(Frame(image: img, tracking: self.lostRun < 3, integrating: eng.orbitDegrees == nil || eng.infos.last?.fused == true))
         }
     }
 
     /// After the last push: mesh the volume and save the model into `scan` (on the fusion
     /// queue, which keeps the engine to itself until done).
-    func finish(scan: URL, settings: MeshSettings, completion: @escaping (Result<Void, Error>) -> Void) {
-        PendingModels.shared.begin(scan)
+    func finish(writer: SessionWriter, resolution: ScanResolution) {
+        let scan = writer.root
+        let pending = PendingModels.shared
         let skippedNow = lock.withLock { skipped }
         queue.async {
-            defer { PendingModels.shared.end(scan) }
+            defer { pending.end(scan) }
             guard let eng = self.engine, self.started, eng.poses.count > 1 else {
-                completion(.failure(FusionError.message("Nothing was fused.")))
+                pending.warn(scan, "Live tracking failed. The raw scan was kept for recovery.")
+                return
+            }
+            if self.mode == .gpt && !eng.infos.dropFirst().contains(where: \.fused) {
+                pending.warn(scan, "No additional views aligned. The raw scan was kept for recovery.")
                 return
             }
             let stats = ModelBuilder.stats(eng, seconds: Date().timeIntervalSince(self.startTime), live: true)
             if skippedNow > 0 { NSLog("live fusion skipped %d frames (GPU behind)", skippedNow) }
-            let r = Result { _ = try ModelBuilder.finish(eng, stats: stats, settings: settings, scan: scan) }
-            // the live model is there: the viewer can open it while the detail pass runs
-            guard case .success = r, AppSettings.detailVoxelMM > 0, !settings.preview else { completion(r); return }
-            PendingModels.refining.begin(scan)
-            PendingModels.shared.end(scan)
-            defer { PendingModels.refining.end(scan) }
             do {
-                _ = try ModelBuilder.refine(eng, frameIds: self.frameIds, scan: scan, settings: settings, stats: stats)
+                let settings = AppSettings.mesh
+                var refined = false
+                var keepRaw = writer.keepRaw
+                do {
+                    try writer.waitForWrites()
+                    if resolution != .standard {
+                        refined = try autoreleasepool {
+                            try ModelBuilder.refine(eng, frameIds: self.frameIDs, scan: scan,
+                                                    settings: settings, stats: stats, targetMM: resolution.gridMM,
+                                                    progress: { pending.refining(scan, done: $0, total: $1) }) != nil
+                        }
+                        if !refined { throw FusionError.message("No usable detail alignment.") }
+                    }
+                } catch {
+                    keepRaw = true
+                    pending.warn(scan, "Saved the live model and kept the raw scan. \(error)")
+                }
+                if !refined {
+                    _ = try ModelBuilder.finish(eng, stats: stats, settings: settings, scan: scan,
+                                                cameras: PhotoCamera.tracked(eng, self.frameIDs))
+                }
+                try CompactScan.finish(scan, keepRaw: keepRaw) { pending.update(scan, $0) }
             } catch {
-                NSLog("detail pass failed, keeping the live model: %@", "\(error)")
+                pending.warn(scan, "Finishing failed. The original scan was kept. \(error)")
             }
-            completion(r)
         }
     }
 
