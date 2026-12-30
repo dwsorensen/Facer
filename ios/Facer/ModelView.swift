@@ -363,6 +363,7 @@ struct ModelView: View {
         }
         .onChange(of: scenePhase) { _, phase in if phase == .background { editor.actor.suspend() } }
         .onChange(of: editor.remeshing) { _, busy in
+            if !busy, !sheetUp { turntable.frame(.page) }       // a filled model is shorter
             guard !busy, shareWhenFilled else { return }
             shareWhenFilled = false
             if editor.editError == nil, editor.phase == .done, !editor.settings.preview { editor.share() }

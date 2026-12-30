@@ -59,11 +59,11 @@ final class Turntable: NSObject, ObservableObject, SCNSceneRendererDelegate {
         let middle: Float, tall: Float          // height at the view's centre, and height the view covers
         switch f {
         case .page:
-            // stands between 12% and 63% of the way down the screen, above the dial
-            tall = max((top - foot) / 0.51, 0.62)
-            middle = (top + foot) / 2 - tall * 0.125
-        case .whole: tall = (top - foot) * 1.3; middle = (top + foot) / 2
-        case .face: tall = 0.40; middle = b.crown - 0.145
+            // stands between 15% and 64% of the way down the screen, above the dial
+            tall = max((top - foot) / 0.49, 0.62)
+            middle = (top + foot) / 2 - tall * 0.105
+        case .whole: tall = (top - foot) * 1.45; middle = (top + foot) / 2 + tall * 0.03       // clear of the title
+        case .face: tall = 0.48; middle = b.crown - 0.13
         }
         let fov = Float(p.camera.camera?.fieldOfView ?? 30) * .pi / 180
         return Pose(target: b.axis + b.up * middle, azimuth: azimuth, elevation: elevation, distance: tall / 2 / tan(fov / 2))

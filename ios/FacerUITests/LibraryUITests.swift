@@ -25,10 +25,13 @@ final class LibraryUITests: XCTestCase {
         #if targetEnvironment(simulator)
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-sampleLibrary", "-scanList", "NO", "-scanSort", "Newest first"]
+        app.launchArguments = ["-sampleLibrary", "-scanSort", "Newest first"]
         app.launch()
         openLibrary(app)
         XCTAssertTrue(app.buttons["Select"].waitForExistence(timeout: 10))
+        // not as a launch argument: those outrank what the app stores, so the menu would do nothing
+        app.buttons["Scan Settings"].tap()
+        app.buttons["Grid"].tap()
         saveScreen("Grid")
         app.buttons["Scan Settings"].tap()
         app.buttons["List"].tap()

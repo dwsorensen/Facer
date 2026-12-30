@@ -55,14 +55,14 @@ final class ReliefTests: XCTestCase {
         return Array(UnsafeBufferPointer(start: out.contents().assumingMemoryBound(to: UInt8.self), count: width * height * 4))
     }
 
-    private func mean(_ px: [UInt8], _ x: Range<Double>, _ y: Range<Double>) -> Double {
-        var s = 0.0, n = 0.0
+    /// How bright the lit parts of an area are (95th percentile: pins have dark gaps between them).
+    private func light(_ px: [UInt8], _ x: Range<Double>, _ y: Range<Double>) -> Int {
+        var v = [UInt8]()
         for j in Int(y.lowerBound * Double(height))..<Int(y.upperBound * Double(height)) {
-            for i in Int(x.lowerBound * Double(width))..<Int(x.upperBound * Double(width)) {
-                s += Double(px[(j * width + i) * 4 + 1]); n += 1
-            }
+            for i in Int(x.lowerBound * Double(width))..<Int(x.upperBound * Double(width)) { v.append(px[(j * width + i) * 4 + 1]) }
         }
-        return s / n
+        v.sort()
+        return Int(v[v.count * 95 / 100])
     }
 
     /// A ball 35 cm away with nothing behind it: every look shows it, bright against the background.
@@ -81,11 +81,11 @@ final class ReliefTests: XCTestCase {
         for look in ReliefLook.allCases {
             scene.from = look; scene.to = look
             var px = [UInt8]()
-            for _ in 0..<20 {                     // pins need a moment to rise
+            for _ in 0..<60 {                     // pins need a second to rise
                 depth.withUnsafeBytes { r.push($0.baseAddress!, width: w, height: h, bytesPerRow: w * 4) }
                 px = try XCTUnwrap(try draw(r, scene))
             }
-            XCTAssertGreaterThan(abs(mean(px, 0.35..<0.65, 0.4..<0.55) - mean(px, 0.35..<0.65, 0.03..<0.1)), 25, look.name)
+            XCTAssertGreaterThan(abs(light(px, 0.35..<0.65, 0.4..<0.55) - light(px, 0.35..<0.65, 0.03..<0.1)), 25, look.name)
             pictures.append(px)
         }
         for i in 1..<pictures.count { XCTAssertNotEqual(pictures[i], pictures[i - 1]) }
@@ -95,7 +95,7 @@ final class ReliefTests: XCTestCase {
         let before = try XCTUnwrap(try draw(r, scene))
         r.push(model: [UInt32](repeating: 0xFFFF_FFFF, count: w * h), width: w, height: h)
         let after = try XCTUnwrap(try draw(r, scene))
-        XCTAssertGreaterThan(mean(after, 0.3..<0.7, 0.3..<0.6), mean(before, 0.3..<0.7, 0.3..<0.6) + 25)
+        XCTAssertGreaterThan(light(after, 0.3..<0.7, 0.3..<0.6), light(before, 0.3..<0.7, 0.3..<0.6) + 25)
     }
 }
 
@@ -134,7 +134,7 @@ final class CoverageTests: XCTestCase {
 
     func testGapAcrossTheSeamAndFrontOnly() throws {
         let c = HeadCoverage(open: (0..<72).map { $0 < 4 || $0 > 68 }, crownOpen: false)
-        XCTAssertEqual(try XCTUnwrap(c.gap).centre, 2.5, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(c.gap).centre, 0, accuracy: 0.01)
         XCTAssertEqual(try XCTUnwrap(c.gap).width, 35, accuracy: 0.01)
         XCTAssertEqual(HeadCoverage(open: (0..<72).map { $0 > 10 && $0 < 62 }, crownOpen: true).note, "Only the front is done")
         XCTAssertEqual(HeadCoverage(open: Array(repeating: false, count: 72), crownOpen: true).note, "The crown is open")

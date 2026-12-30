@@ -127,7 +127,7 @@ struct ScansView: View {
             Spacer()
             Label("\(scans.filter(\.local).storage) on iPhone", systemImage: "iphone")
         }
-        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        .font(.caption.monospacedDigit()).foregroundStyle(Color.ink.opacity(0.72))
         .padding(.horizontal, 16).padding(.vertical, 10)
     }
 
@@ -217,9 +217,9 @@ struct ScansView: View {
                             Text("·")
                             Text(s.location).foregroundStyle(s.cloud == .unavailable ? Color.signal : Color.ink)
                         }
-                    }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    if list && !s.local { Text("0 bytes on iPhone").font(.caption2).foregroundStyle(.secondary) }
-                    if s.compact { Text("Compact").font(.caption).foregroundStyle(.secondary) }
+                    }.font(.caption.monospacedDigit()).foregroundStyle(Color.ink.opacity(0.72))
+                    if list && !s.local { Text("0 bytes on iPhone").font(.caption2).foregroundStyle(Color.ink.opacity(0.72)) }
+                    if s.compact { Text("Compact").font(.caption).foregroundStyle(Color.ink.opacity(0.72)) }
                     if !s.finished { Text("Interrupted").font(.caption).foregroundStyle(Color.signal) }
                 }.minimumScaleFactor(0.77)
                 if list { Spacer(minLength: 40) }
@@ -441,7 +441,7 @@ private struct ScanPreview: View {
     var body: some View {
         Color.shelfFloor.overlay {
             if let image { Image(uiImage: image).resizable().scaledToFill() }
-            else { Image(systemName: scan.finished ? "cube" : "exclamationmark.triangle").font(.title2).foregroundStyle(.secondary) }
+            else { Image(systemName: scan.finished ? "cube" : "exclamationmark.triangle").font(.title2).foregroundStyle(Color.ink.opacity(0.72)) }
         }
         .overlay(alignment: .bottomTrailing) {
             if !scan.local { Image(systemName: "icloud.and.arrow.down.fill").padding(6).background(.black.opacity(0.65), in: Circle()).padding(3) }

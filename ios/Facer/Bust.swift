@@ -82,7 +82,7 @@ struct BustFrame {
     let axis: SIMD3<Float>
     /// Half the width of what stands on the plinth, near the base.
     let reach: Float
-    static let depth: Float = 0.315          // crown to plinth, metres
+    static let depth: Float = 0.29          // crown to plinth, metres
 
     init(_ mesh: FusedMesh) {
         let up = SIMD3<Float>(simd_normalize(mesh.up))
@@ -162,7 +162,7 @@ enum Bust {
         let foot = f.axis + f.up * f.base, camera = model.cameraNode.camera!
         camera.fieldOfView = 20
         camera.projectionDirection = .vertical
-        model.setView(azimuth: azimuth, elevation: 5, target: foot + f.up * 0.129, distance: 1.36)
+        model.setView(azimuth: azimuth, elevation: 5, target: foot + f.up * 0.119, distance: 1.27)
         return model.snapshot(width: Int(size.width), height: Int(size.height), device: device)
     }
 }
@@ -179,8 +179,8 @@ enum PlinthStand {
         old?.removeFromParentNode()
         let stand = SCNNode()
         stand.name = "plinth"
-        let radius: Float = cut ? 0.084 : max(0.10, min(f.reach * 0.62, 0.15))
-        let base = cut ? f.base : f.bottom + 0.004
+        let radius: Float = cut ? 0.088 : max(0.085, min(f.reach * 0.45, 0.105))
+        let base = cut ? f.base : f.bottom - 0.004
         let cylinder = SCNCylinder(radius: CGFloat(radius), height: CGFloat(height))
         cylinder.radialSegmentCount = 96
         cylinder.materials = [stone()]
@@ -189,11 +189,11 @@ enum PlinthStand {
         stand.addChildNode(node)
         if cut {
             // solid neck inside the cut, for scans that never saw the back
-            let core = SCNCone(topRadius: 0.036, bottomRadius: CGFloat(BustCut.foot - 0.006), height: 0.075)
+            let core = SCNCone(topRadius: 0.03, bottomRadius: CGFloat(BustCut.foot - 0.006), height: 0.05)
             core.radialSegmentCount = 72
             core.materials = [surface(nil)]
             let c = SCNNode(geometry: core)
-            c.simdPosition = SIMD3(0, 0.0375, 0)
+            c.simdPosition = SIMD3(0, 0.025, 0)
             stand.addChildNode(c)
         }
         stand.simdOrientation = simd_quatf(from: [0, 1, 0], to: f.up)
@@ -209,7 +209,7 @@ enum PlinthStand {
     }
 
     enum BustCut {
-        static let foot: Float = 0.072, slope: Float = 1.05, from: Float = 0.085
+        static let foot: Float = 0.078, slope: Float = 1.2, from: Float = 0.06
     }
 
     private static let light = """

@@ -112,14 +112,15 @@ struct ShelfView: View {
                         Button { tap(name, scan) } label: {
                             BustImage(scan: scan) { notes[name] = $0 }
                                 .frame(width: width, height: width * Bust.size.height / Bust.size.width)
+                                // the picture's empty sides must not cover the neighbours
+                                .contentShape(Rectangle().size(width: step, height: width * 1.3).offset(x: (width - step) / 2))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(names.title(name))
                         .accessibilityHint(name == shown ? "Opens the model" : "Brings it forward")
                         .frame(width: step, height: g.size.height, alignment: .bottom)
                         .visualEffect { view, p in
-                            let mid = p.bounds(of: .scrollView)?.midX ?? 0
-                            let d = (p.size.width / 2 - mid) / step, a = min(abs(d), 2)
+                            let d = (p.frame(in: .named("shelf")).midX - g.size.width / 2) / step, a = min(abs(d), 2)
                             return view
                                 .scaleEffect(1 - 0.56 * min(a, 1) - 0.1 * max(0, a - 1), anchor: UnitPoint(x: 0.5, y: 0.97))
                                 .offset(x: -d * 14, y: -g.size.height * 0.085 * min(a, 1.3))
@@ -129,9 +130,10 @@ struct ShelfView: View {
                     }
                 }
                 .scrollTargetLayout()
+                .padding(.horizontal, (g.size.width - step) / 2)
             }
-            .contentMargins(.horizontal, (g.size.width - step) / 2, for: .scrollContent)
-            .scrollTargetBehavior(.viewAligned)
+            .coordinateSpace(.named("shelf"))
+            .scrollTargetBehavior(Stops(step: step))
             .scrollPosition(id: $shown, anchor: .center)
             .scrollClipDisabled()
             .sensoryFeedback(.selection, trigger: shown) { old, new in old != nil && new != nil }
@@ -190,6 +192,15 @@ struct ShelfView: View {
     }
 }
 
+/// Comes to rest with a head in the middle.
+private struct Stops: ScrollTargetBehavior {
+    let step: CGFloat
+    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
+        guard target.anchor == nil else { return }       // scrolling to a tapped head: already exact
+        target.rect.origin.x = (target.rect.origin.x / step).rounded() * step
+    }
+}
+
 /// The plinth before anyone has been scanned.
 private struct EmptyPlinth: View {
     var body: some View {
@@ -237,7 +248,7 @@ actor BustShelf {
 
     func picture(_ scan: URL) async -> (image: UIImage?, note: String?) {
         guard !Task.isCancelled else { return (nil, nil) }
-        if await !PendingModels.shared.isPending(scan) { autoreleasepool { _ = Bust.ensure(scan) } }
+        if !PendingModels.shared.isPending(scan) { autoreleasepool { _ = Bust.ensure(scan) } }
         let file = Bust.url(scan)
         let date = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
         let key = "\(file.lastPathComponent) \(date?.timeIntervalSince1970 ?? 0)" as NSString
