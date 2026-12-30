@@ -36,6 +36,12 @@ targets:
       base:
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
+      configs:
+        # The preview and fusion are per-pixel Swift: unoptimized, one preview frame takes ~100x longer.
+        # So Debug builds for a phone (Xcode's Run button) are optimized too; Simulator ones are not.
+        Debug:
+          "SWIFT_OPTIMIZATION_LEVEL[sdk=iphoneos*]": "-O"
+          "SWIFT_COMPILATION_MODE[sdk=iphoneos*]": wholemodule
   FacerTests:
     type: bundle.unit-test
     platform: iOS

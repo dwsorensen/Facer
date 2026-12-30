@@ -41,6 +41,10 @@ Signing: put your team and a bundle id in `Config/Local.xcconfig` (gitignored; s
 pick it as the run destination, press Run. iOS 17 or later. With a free Personal Team the app
 stops launching after 7 days; press Run again to renew.
 
+Phone builds are always optimized (`-O`), Debug included (`project.yml`). Without that the default
+preview style takes 868 ms per 640×480 frame instead of 7.7 ms (measured on an M1 Pro), and the app
+crawls. To step through code in the debugger on the phone, remove those two lines temporarily.
+
 Tests: `xcodebuild test -project Facer.xcodeproj -scheme Facer -destination 'platform=iOS Simulator,name=iPhone 17 Pro'`.
 
 From the command line, without opening Xcode (phone plugged in and unlocked):
