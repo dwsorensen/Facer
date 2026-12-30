@@ -121,6 +121,46 @@ def test_icp_recovers_small_motion():
     assert np.degrees(np.arccos(np.clip((np.trace(T[:3, :3].T @ T_true[:3, :3]) - 1) / 2, -1, 1))) < 0.1
 
 
+
+def test_segments_undo_slow_drift():
+    # a lumpy "head" (three spheres) seen over 12 s from a swinging camera; the tracked poses drift
+    from headscan.segments import align_segments
+
+    balls = [((0, 0, 0.35), 0.075), ((0.03, -0.02, 0.29), 0.03), ((-0.045, 0.045, 0.31), 0.028)]
+    centre = np.array([0, 0, 0.35])
+
+    def depth(T):
+        z = np.stack([sphere_depth(T, np.array(c), r) for c, r in balls])
+        return np.where((z > 0).any(0), np.where(z > 0, z, 9).min(0), 0).astype(np.float32)
+
+    truth, tracked, times = [], [], np.arange(96) / 8
+    for t in times:
+        R = exp_so3(np.array([0.2 * np.sin(t), 0.5 * np.sin(0.8 * t), 0]))
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = R, centre - R @ np.array([0, 0, 0.35])
+        D = np.eye(4)                                   # drift: up to 4 mm and 2 degrees by the end
+        D[:3, :3] = exp_so3(np.radians([0, 2, 1]) * t / 12)
+        D[:3, 3] = centre - D[:3, :3] @ centre + np.array([0.003, -0.002, 0.002]) * t / 12
+        truth.append(T)
+        tracked.append(D @ T)
+    use = [k % 7 != 3 for k in range(96)]               # unusable frames get a correction too
+    out, info = align_segments(times, tracked, use, centre, lambda k: depth(truth[k]), K, 0.1, 1.0)
+    assert info["segments"] == 4 and not info.get("failed")
+
+    def error(poses):
+        """head points in the first frame's terms, mm: how far each frame's pose is off"""
+        p = np.array([[0.03, -0.02, 0.26, 1], [-0.06, 0.05, 0.3, 1], [0.05, 0.05, 0.31, 1]])
+        off = [T @ np.linalg.inv(T0) @ p.T for T, T0 in zip(poses, truth)]
+        return np.array([1e3 * np.linalg.norm((o - off[0])[:3], axis=0).max() for o in off])
+
+    before, after = error(tracked), error(out)
+    assert before.max() > 4 and after.max() < 1.6 and after.mean() < 0.3 * before.mean(), (before.max(), after.max(), after.mean())
+
+    # too short to split: untouched
+    same, info = align_segments(times[:12], tracked[:12], use[:12], centre, lambda k: depth(truth[k]), K, 0.1, 1.0)
+    assert info["segments"] == 0 and np.array_equal(same, tracked[:12])
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_"):

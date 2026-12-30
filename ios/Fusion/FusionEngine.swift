@@ -523,6 +523,16 @@ final class FusionEngine {
         infos.append(FrameInfo(ok: true, pairs: 0, rmsMetres: 0))
     }
 
+    /// The surface seen from `pose` at a quarter of the depth resolution: `body` gets each pixel's
+    /// world point and normal.
+    func surface(from pose: simd_double4x4, _ body: (SIMD3<Float>, SIMD3<Float>) -> Void) {
+        run { cb in encodeRaycast(cb, pose: pose) }
+        let n = levelIntr[1].width * levelIntr[1].height
+        let V = modelV[1].contents().bindMemory(to: SIMD4<Float>.self, capacity: n)
+        let N = modelN[1].contents().bindMemory(to: SIMD4<Float>.self, capacity: n)
+        for i in 0..<n where V[i].w > 0 { body(SIMD3(V[i].x, V[i].y, V[i].z), SIMD3(N[i].x, N[i].y, N[i].z)) }
+    }
+
     /// Track and fuse one more frame. Returns what the tracker found. `gap`: session frames
     /// since the previous one given here (more than 1 when the live view skipped some).
     /// `gyro`: the frame's gyro attitude; a tracked rotation that disagrees with it (GyroGate)

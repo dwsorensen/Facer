@@ -73,7 +73,9 @@ to the same surface). Other flags: `--cut CM`, `--preset crisp|natural|smooth|so
 (the live view's shading of the last frame), `--live-skip N` (the live pass sees every N-th
 frame, as on the phone when its GPU falls behind), `--no-gyro` (live pass without the gyro
 check), `--detail MM` (the detail pass; also writes detail.json with its per-frame poses, fit
-and which frames it fused). Measured on an M1 Pro (Dec 7 2026), with `--python`:
+and which frames it fused), `--segments SECONDS` (length of the scan segments the detail pass
+aligns to each other, default 3, 0 = off), `--hold-out` (the detail pass never fuses every other
+second of frames, so `python/scripts/consistency.py` can score it on them). Measured on an M1 Pro (Dec 7 2026), with `--python`:
 
 | | Python (numba, CPU) | Metal (facerfuse) |
 |---|---|---|
@@ -209,6 +211,7 @@ cd python && .venv/bin/python scripts/reconstruct.py ~/Downloads/20261207-153000
 | `Fusion/FusionEngine.swift` | per-frame loop as in pipeline.py: prepare, pyramid, predict, coarse-to-fine ICP, integrate |
 | `Fusion/MeshExtractor.swift` | mesh.py port: closed field on the GPU, loop-traced marching cubes, largest observed part, smoothing of filled areas, STL/PLY; sculpt (bilateral normal filtering), thin-part opening, clothing finish (`drape_blend`); `MeshSettings`, `FusedVolume` protocol, `StoredVolume` (volume.bin) |
 | `Fusion/DetailPass.swift` | refine.py port: head-only re-alignment of every saved frame to the live model, fused into a finer grid cropped to the person; memory gate (coarsens the grid to fit half of the available memory) |
+| `Fusion/SegmentAlign.swift` | segments.py port, used by the detail pass: a small model of the head from every ~3 s of the scan, all aligned to each other at once, so the start and end of a scan agree |
 | `Fusion/ModelScene.swift` | the viewer's SceneKit scene, shared with facerfuse: shared live clay shading, coverage colours and offscreen snapshots |
 | `Character/FaceActor.swift` | what both apps drive: expressions, sliders, control points, playback, recording, idle motion |
 | `Character/VoiceCloud.swift` | Google's voice and speech requests (REST, v1beta); the model name is here |
@@ -216,7 +219,7 @@ cd python && .venv/bin/python scripts/reconstruct.py ~/Downloads/20261207-153000
 | `Character/KeyStore.swift` | the Google API key, in the Keychain |
 | `Character/` (the rest) | shared with the Mac viewer: `Portrait` (the scene and its surfaces), face fit and mesh cutting (`Closeup`, `Expressions`, `Features`, `Mouth`), the rig (`Field`, `Handles`, `MouthParts`, `Puppet`), lip sync (`Speech`, `Performer`, `Visemes.bin`), `LineRecorder` |
 | `FacerFuse/main.swift` | macOS command-line wrapper around `Fusion/` (see above) |
-| `FacerTests/` | orientation table, live picture (mapping and every look), head coverage, scan names, depth-view rotation, selfie mesh + PLY size, marching cubes watertightness, STL, contour smoothing, every display style + exclusion, neck-cut height, stored volume round trip, presets, smoothing, detail-pass pose lookup and memory gate |
+| `FacerTests/` | orientation table, live picture (mapping and every look), head coverage, scan names, depth-view rotation, selfie mesh + PLY size, marching cubes watertightness, STL, contour smoothing, every display style + exclusion, neck-cut height, stored volume round trip, presets, smoothing, detail-pass pose lookup and memory gate, segment alignment on a scan with known drift |
 | `Config/Base.xcconfig` | bundle id and signing; includes the gitignored `Config/Local.xcconfig` |
 | `project.yml` | XcodeGen spec, including the Info.plist keys (camera, microphone, motion, file sharing) |
 
