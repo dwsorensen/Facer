@@ -1,5 +1,52 @@
 # Handoff: Facer (formerly HeadScan) prototype
 
+## Update, Dec 30 2026: segments of a scan aligned to each other
+
+* **Why.** On real scans random noise averages out (models from alternating seconds agree to
+  0.2-0.5 mm), but the first and second half of a scan disagree by 0.6-2.4 mm, and the detail pass
+  did not change that: single frames follow whatever model they are aligned to, drift included.
+  The synthetic benchmark has no such error, so it cannot show it.
+* **What.** `ios/Fusion/SegmentAlign.swift` = `python/headscan/segments.py`, run inside the detail
+  pass after its first re-alignment. Every ~3 s of frames becomes a small model of the head (30 cm
+  cube, 2 mm), all are aligned to each other at once (one rigid correction each, Cauchy-weighted
+  point-to-surface), and the corrections are interpolated in time onto the frames. Corrections over
+  20 mm or 10 degrees count as a failed solve: poses stay as tracked. No setting in the app: it runs
+  wherever the detail pass does (HD and 4K scans, Rebuild with Adjustments), **not** for Standard
+  scans, which keep the live surface.
+* **Measured** (Mac, GPT tracker, 1 mm grid, `facerfuse --hold-out`, then `consistency.py`: first
+  vs second half, robust standard deviation in mm, only on frames the pass never used). The first
+  five scans were used to develop it, the other eight not:
+
+  | scan | head, before -> after | skin, before -> after |
+  |---|---|---|
+  | 20261208-080502 | 0.59 -> 0.56 | 0.46 -> 0.44 |
+  | 20261212-174256 | 1.05 -> 1.00 | 0.82 -> 0.76 |
+  | 20261212-183118 | 1.87 -> 1.68 | 1.40 -> 1.08 |
+  | 20261212-184251 | 2.38 -> 1.97 | 2.11 -> 1.62 |
+  | 20261212-221320 | 2.00 -> 1.69 | 1.34 -> 0.99 |
+  | 20261212-183629 | 2.74 -> 1.82 | 2.56 -> 1.05 |
+  | 20261212-201603 | 1.30 -> 1.13 | 1.00 -> 0.81 |
+  | 20261212-173749 | 1.29 -> 1.16 | 0.90 -> 0.82 |
+  | 20261207-220024 | 0.94 -> 0.91 | 0.69 -> 0.66 |
+  | 20261212-173326 | 1.62 -> 1.59 | 1.55 -> 1.51 |
+  | 20261207-212542 | 1.62 -> 1.62 | 1.18 -> 1.16 |
+  | 20261212-173549 | 2.84 -> 2.81 | 3.19 -> 3.22 |
+  | 20261212-173938 | halves barely overlap | no skin in common |
+
+  This is consistency, not accuracy. "Skin" means smooth surface: on 173549 and 173326 (lying on a
+  cushion in a thick jacket) it includes fabric that moves apart from the head, which a rigid
+  correction cannot fix. 95th percentiles change little (hair, edges). The rendered difference on
+  183629 is subtle. synth_baseline: moved 0.1 mm, skin RMS 0.126 -> 0.120 mm. Metal vs Python on
+  221320 (corrections up to 7.7 mm): median 0.005, max 0.014 mm. Adds about 1-3 s on the Mac and
+  27 MB + 3.4 MB per segment. **Unmeasured on the phone.**
+* **Tried, not worth it on this evidence**: a pose graph from photo matches (~10% better photo
+  alignment, depth agreement slightly worse); subtracting a fixed depth-error pattern learnt from
+  other scans (~1%).
+* **Still open**: old sessions have no `tracking_mode` and rebuild with the Claude tracker, which
+  loses more frames than GPT (188 of 451 on 201603 against 0); focus is not locked while recording
+  and only the first frame's calibration is saved (focal length differs 1% between scans); hair
+  could get less weight than skin.
+
 ## Update, Dec 9 2026: no spoken cues; finished model = live view
 
 * **Audio cues removed** (ScanGuide.swift): no speech, no audio session (music is no longer

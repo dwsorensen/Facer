@@ -23,12 +23,14 @@ python/headscan/     reconstruction library
   pipeline.py        per-frame loop: clean depth -> pyramid -> predict -> ICP -> integrate
   mesh.py            closed-surface extraction, neck cut, statue finish (sculpt, thin, drape), print frame
   refine.py          second pass: head-only re-alignment to the finished model, finer re-fusion
+  segments.py        used by refine: ~3 s segments of the scan aligned to each other (undoes slow drift)
   prior.py           person-shaped fill of unseen space (radial map + skull/neck template)
   distortion.py      Apple lens-distortion lookup table -> pinhole depth
   synth/             procedural ground-truth head, TrueDepth-like sensor model, orbit generator
   evaluate.py, report.py, viz.py   benchmark metrics and figures
 python/scripts/      demo.py (synthetic benchmark), reconstruct.py (any session), check_gravity.py,
-                     preview_vs_final.py (live preview vs each stage of the final model)
+                     preview_vs_final.py (live preview vs each stage of the final model),
+                     consistency.py (first vs second half of a real scan, on held-out frames)
 python/tests/        fast unit tests
 docs/FORMAT.md       the contract between the app and the pipeline
 ```
@@ -82,6 +84,8 @@ lives in `ios/Config/Local.xcconfig` (gitignored).
 * The detail pass on the phone (DetailPass.swift, after every scan): time and peak memory are
   unmeasured; the memory gate assumes 20 bytes per fine voxel + 64 MB and half of
   os_proc_available_memory. On the Mac (220024, 713 frames, 0.75 mm): 43 s, estimated peak 2.5 GB.
+* Segment alignment on the phone (SegmentAlign.swift, inside the detail pass): time and memory
+  unmeasured; +1-3 s on the Mac.
 
 ## Working style
 
