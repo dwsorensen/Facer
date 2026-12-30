@@ -50,7 +50,7 @@ struct AnimateSheet: View {
         .overlay {
             if actor.message != nil || actor.fitting {
                 HStack(spacing: 10) {
-                    ProgressView().tint(.seafoam)
+                    ProgressView().tint(.ember)
                     Text(actor.message ?? "Finding the face…").font(.footnote)
                 }
                 .padding(12).background(.ultraThinMaterial, in: Capsule())
@@ -176,7 +176,7 @@ struct AnimateSheet: View {
                     Text(item.rawValue).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .foregroundStyle(active ? Color.black : Color.primary)
-                        .background(active ? Color.seafoam : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                        .background(active ? Color.ember : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(active ? .isSelected : [])
@@ -231,26 +231,19 @@ struct AnimateSheet: View {
 }
 
 /// The way into the sheet, with play and pause beside it once a song is loaded.
-struct AnimateButton: View {
+struct TalkButton: View {
     @ObservedObject var actor: FaceActor
     let open: () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
+            Button(action: open) { Text("Talk").frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle()) }
             if actor.song != nil {
                 Button { actor.singing ? actor.pause() : actor.play() } label: {
-                    Image(systemName: actor.singing ? "pause.fill" : "play.fill").frame(width: 48, height: 44)
+                    Image(systemName: actor.singing ? "pause.fill" : "play.fill").frame(width: 44).frame(maxHeight: .infinity).contentShape(Rectangle())
                 }.accessibilityLabel(actor.singing ? "Pause" : "Play")
-                Divider().frame(height: 20)
-            }
-            Button(action: open) {
-                Label("Animate", systemImage: "face.smiling").font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 18).frame(height: 44).contentShape(Rectangle())
             }
         }
-        .foregroundStyle(.white)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.08)))
     }
 }
 

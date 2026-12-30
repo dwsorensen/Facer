@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -85,17 +86,21 @@ struct ScanInfo: Identifiable, Hashable {
     }
 
 }
+
 extension ScanInfo {
-    /// The newest scan's thumbnail, for the main screen's scans button.
-    static func latestThumbnail() -> UIImage? {
-        guard let newest = directories().first(where: ModelStore.exists) else { return nil }
-        if UserDefaults.standard.bool(forKey: "paintedThumbs"),
-           let painted = UIImage(contentsOfFile: ModelStore.paintedThumb(newest).path) { return painted }
-        ModelStore.ensureThumbnail(newest)
-        return UIImage(contentsOfFile: ModelStore.thumb(newest).path)
+    /// The newest head, small, for the main screen's button.
+    static func latestBust() -> UIImage? {
+        let all = directories()
+        guard let newest = all.first(where: ModelStore.exists) else { return nil }
+        Bust.prune(keeping: Set(all.map(\.lastPathComponent)))
+        Bust.ensure(newest)
+        guard let src = CGImageSourceCreateWithURL(Bust.url(newest) as CFURL, nil),
+              let small = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 260,
+                kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+        return UIImage(cgImage: small)
     }
 }
-
 
 @MainActor
 final class ScanFavorites: ObservableObject {

@@ -8,13 +8,13 @@ the phone stay, and the folder format is still `headscan-session`.
 
 ## Tracking
 
-The camera's **GPT / Claude** menu selects the tracker before recording. GPT is the initial
+Camera settings › Tracking selects the tracker before recording. GPT is the initial
 choice. Claude keeps the original depth tracker. Both run on-device. Rebuilding a raw scan
 uses the tracker recorded with it. See [Tracking](TRACKING.md) for methods and replay results.
 
 ## Scan resolution
 
-Use the upper-left menu before recording. HD is the initial selection. The menu remembers the last choice and shows the delivered color dimensions under its name.
+Camera settings › Detail, before recording. HD is the initial selection. The last choice is remembered, and the delivered color dimensions are shown beside it.
 
 | Mode | Color target | JPEG quality | Target grid |
 |---|---|---|---|
@@ -91,45 +91,47 @@ manifold (unit test `MeshTests`). The Simulator's debug build took 58 s for the 
 
 ## Things to try
 
-The main screen works like a camera app: the live depth view fills a 3:4 frame, and below it
-there are three buttons. **Left**: your scans (it shows the latest model). **Centre**: play to
-start, stop to end; the ring around it fills as the scan goes round (two loops). **Right**:
-display style. **Top right (•••)**: the *exclude beyond* slider. There is no other text on
-screen; distance and pace come from the voice and haptic cues.
+The main screen is the camera: the live depth fills it as a relief, and you sink into it. **Left**:
+your heads. **Centre**: start; it shrinks while the head is too near or too far. **Right**: the
+look. **Top right**: camera settings. Words appear only when something needs doing ("Come closer").
 
-1. **Display.** The right-hand button opens a sheet with colour scales (Turbo, Viridis, Magma,
-   Mono) and contour themes: Night (teal and yellow), Topo (map tints, brown lines), Heat
-   (MATLAB "hot"), Arctic, Ember, Miami (pink-to-cyan lines on indigo) and Paper (graphite on
-   paper). Contours are drawn every *Line spacing* (1–20 mm, every 5th line stronger) after an
-   edge-preserving *Smoothing* of the depth (0–10 px; it averages only neighbours within 15 mm,
-   so the face is not blended into the background). Black is no data: try hair, glasses, a
-   black sweater, a window behind you.
-2. **Exclude beyond.** ••• opens a slider (25–100 cm). Anything further away disappears from the
-   view as you slide, and the fusion treats it as empty space. It is saved with each scan
-   (`max_depth_m`), and reconstruct.py uses it.
+1. **Looks.** Tap the right-hand button for the next one: **Pins** (a board of spring-loaded pins;
+   touch it to press them in), **Layers** (stacked sheets, one per depth step), **Plaster** (a
+   smooth cast) and **Map** (contour themes and colour scales). Hold it to pick one, or to choose
+   the map's colours. Contour spacing is in camera settings while Map is shown.
+2. **Camera settings.** *Ignore beyond* (25–100 cm): anything further away disappears from the
+   picture as you slide, and the fusion treats it as empty space. It is saved with each scan
+   (`max_depth_m`), and reconstruct.py uses it. Below it: detail, tracking, and keeping raw scans.
 3. **A scan.** Seat someone (or put a mannequin head, a ball or a box on a stool). Phone in
-   portrait, screen toward them, 30 to 40 cm away. Tap play and walk around them. Make one loop at eye level, then a second loop with the phone higher, tilted down at the
-   crown. The frame now shows the **model being built, live**, seen from where the phone is
-   (clay; blue where it has only been seen once or twice). An amber edge means tracking is
-   lost. Return to a previously scanned view. If GPT shows “Hold steady”, pause briefly
-   while it checks alignment. Tap stop to finish. Higher resolutions take longer to process.
-4. **View or regenerate a model.** Drag to turn it and pinch to zoom. Blue marks thinly
-   observed areas. Coverage highlights areas with low confidence in orange.
+   portrait, screen toward them, 30 to 40 cm away. Tap start and walk around them. Make one loop at eye level, then a second loop with the phone higher, tilted down at the
+   crown. The pins flatten and the **model being built** rises out of them as clay, seen from
+   where the phone is (see-through where it has only been seen once or twice). Each ring of ticks
+   around the stop button is one loop. An orange edge means tracking is lost. Return to a previously scanned view. If GPT shows “Hold steady”, pause briefly
+   while it checks alignment. Stop to finish. Higher resolutions take longer to process.
+4. **The shelf, and one model.** The left-hand button opens the shelf: each head as a bust on a
+   plinth, with what is still open. Tap the caption to name someone. The grid button (top right)
+   opens all scans: storage, iCloud, export, delete. Names are kept on this phone, not in the scan.
+
+   On a model's page, drag it or the dial to turn it and pinch to zoom. Orange stripes are the
+   inside of the head seen through an opening; the dial's orange ticks are the directions that
+   are open, and tapping the message turns the head there. **Fill it in** closes the model and
+   flattens its base for printing; **Open it again** goes back to the scan. **Print** shares the
+   STL (and offers to fill it in first). Blue marks thinly observed areas. Coverage highlights areas with low confidence in orange.
    After capture, Facer processes color and verifies the editable model before removing
-   the original frames. **Keep Raw Scans** in the resolution menu or Scan Settings
+   the original frames. **Keep raw scans** in camera settings or Scan Settings
    retains the photos and depth files for future scans. Failed processing keeps the originals.
    For an existing local scan, select it in Scans and tap **Compact**, or open the model
    and choose **••• › Save Model & Delete Raw Scan**. Confirm to remove local source frames.
    Existing ZIP archives stay unchanged.
 
-   For a raw scan, tap ••• in the viewer or on a scan in Scans and choose **Regenerate Model**.
+   For a raw scan, tap ••• on the model's page or on a scan in All scans and choose **Regenerate Model**.
    This replays the original depth frames with the recorded tracker, using
    the recorded depth limit when available. It replaces the previous model and adjustments
    after a successful rebuild. Raw data stays on the phone. A replay can differ slightly
    because saved depths are quantized and live capture may skip frames.
 
-   The viewer starts in **Color** and falls back to **Clay** if saved photos are unavailable.
-   Older scans align their frames once on first use. Cancel or switch back to Clay to stop.
+   A model opens in clay, or painted if the last one was left painted. **Paint** needs the saved photos.
+   Older scans align their frames once on first use. Cancel to stop.
    Compact models store color samples and any front texture in `model/surface-v1.plist`.
    Color transfers to nearby vertices after edits. New surfaces can have neutral fill.
    Raw models keep tracked poses in `model/cameras.json`. The optional `model/photo-v1.bin`
@@ -137,7 +139,7 @@ screen; distance and pace come from the voice and haptic cues.
    the mesh returns to Clay and a changed vertex digest triggers repainting on demand.
    **Coverage** shows geometry confidence. Color is viewer-only and does not change the STL.
 
-5. **Animate a model.** Open a model and tap **Animate**. It is a game character, not a likeness
+5. **Animate a model.** Open a model and tap **Talk**. It is a game character, not a likeness
    meant to pass as footage, and the STL keeps the original shape.
    - **Perform**: choose an audio file, or **Record a Line** with the microphone. The model says or
      sings it in the **Character** view (the scan relit, with teeth, tongue and moving eyes). For a
@@ -154,14 +156,14 @@ screen; distance and pace come from the voice and haptic cues.
      (double-tap one to put it back).
    - **Mouth**: jaw, upper and lower lip, and lip shape sliders.
 
-   Swipe the sheet down to watch full screen; play and pause stay next to Animate. The first use
+   Swipe the sheet down to watch full screen; play and pause stay next to Talk. The first use
    fits the face. **This does not work in the Simulator**, where Apple's face landmark detector
    fails. Speed on a phone has not been measured. `mac/README.md` explains how it works and its limits.
 
-   For printing, turn off **Adjust › Match live view**. Set the base and smoothing for this
+   For more control than **Fill it in**, use **••• › Adjust**: turn off *Match live view* and set the base and smoothing for this
    scan. For raw scans, to re-align frames on the selected grid, choose
    **••• › Rebuild with Adjustments**. Share exports STL geometry in millimetres.
-5. **Send the raw scan to the Mac.** Enable **Keep Raw Scans** before recording for Python reconstruction. In *Scans*, touch and hold a scan › *Export ZIP* for AirDrop; the same menu shows a single depth frame in 3D. On the Mac:
+5. **Send the raw scan to the Mac.** Enable **Keep Raw Scans** before recording for Python reconstruction. In *All scans*, touch and hold a scan › *Export ZIP* for AirDrop; the same menu shows a single depth frame in 3D. On the Mac:
 
 ```sh
 cd python && .venv/bin/python scripts/reconstruct.py ~/Downloads/20261207-153000.zip --out out/first
@@ -186,15 +188,22 @@ cd python && .venv/bin/python scripts/reconstruct.py ~/Downloads/20261207-153000
 | `Facer/CaptureController.swift` | AVCaptureSession on the front TrueDepth camera, depth format choice, synchronized depth + colour, clock conversion, display orientation via `AVCaptureDevice.RotationCoordinator` |
 | `Facer/SessionWriter.swift` | writes `depth/*.u16`, `color/*.jpg`, `session.json` (intrinsics scaled to the depth buffer, Apple distortion tables, IMU per frame, `camera_from_device` derived from the rotation coordinator) |
 | `Facer/MotionRecorder.swift` | 100 Hz CoreMotion ring buffer, nearest-sample lookup, yaw from gyro · gravity |
-| `Facer/ScanGuide.swift` | spoken and haptic cues: distance band, pace ticks, speed warning, loop progress |
-| `Facer/ContentView.swift` | camera-style main screen: live depth view or live model (3:4), scans thumbnail / play-stop with progress ring / display; ••• exclude-beyond slider; display sheet with rendered swatches; pauses the camera while Scans or a model is open |
-| `Facer/DepthColormap.swift` | colour scales and contour themes (base, line and index-line colours by depth, or cycling by level for Miami), exclusion distance, rotated and mirrored like the preview |
+| `Facer/ScanGuide.swift` | haptic cues and what to tell the person: distance band with slack, pace ticks, loop progress |
+| `Facer/ContentView.swift` | home and scanning screen, tick rings, camera settings sheet; pauses the camera while the shelf or a model is open |
+| `Facer/Relief.swift`, `ReliefShaders.swift` | the live picture's Metal renderer: cleans the depth, springs the pins, draws the looks and the growing model. No UIKit; shaders compiled at run time |
+| `Facer/ReliefView.swift` | puts it on screen: camera and fusion queues hand frames straight to the GPU, no per-frame SwiftUI; draws only when something changed |
+| `Facer/Plinth.swift` | colours, pill buttons, the room behind a plinth, sheet style |
+| `Facer/ShelfView.swift` | the shelf, scan names, and the worker that makes and decodes bust pictures |
+| `Facer/Bust.swift` | a model as a bust: clay and plinth materials, orange insides, the picture (cached in Caches/Busts-v1), and which directions are still open (`HeadCoverage`) |
+| `Facer/Turntable.swift` | the model page's camera moves and the turn dial |
+| `Facer/ScanReplay.swift` | Simulator only, debug builds: `-replay SESSION_DIR` plays a saved scan through the camera and scanning screens |
+| `Facer/DepthColormap.swift` | palettes of the Map look (colour scales and contour themes); its CPU renderer is the reference for orientation tests |
 | `Facer/LiveFusion.swift` | real-time fusion while recording: engine prepared from the live calibration, frames queued to the GPU (skipped past a backlog of 3), ray-cast preview from the current pose, mesh + save on stop |
 | `Facer/ModelStore.swift` | `model/` folder (STL, PLY, info, volume, thumbnail), app-wide settings, live/remesh/rebuild builders, pending-model registry |
 | `Facer/Selfie3D.swift` | depth frame → triangle mesh, SceneKit turntable viewer, PLY export; also loads a frame from a saved scan |
-| `Facer/ModelView.swift` | model viewer and editor: waits for a live model or rebuilds, clay / color / character / coverage, Adjust sheet (base cut, smoothing presets and sliders, debounced re-mesh), STL share |
+| `Facer/ModelView.swift` | model page and editor: waits for a live model or rebuilds, fill / open, paint, talk, print, Adjust sheet (debounced re-mesh), STL share |
 | `Facer/AnimateView.swift` | the Animate sheet: performing, recording a line, expressions, mouth sliders, control points |
-| `Facer/ScansView.swift` | scan grid with thumbnails: tap to open; touch and hold: share STL, share zip, one depth frame, delete |
+| `Facer/ScansView.swift` | all scans: grid or list, select, storage, iCloud, export, delete |
 | `Fusion/FusionShaders.swift` | Metal kernels (compiled at run time): undistort, edge mask, bilateral, pyramid, normals, TSDF integration, ray casting, ICP sums, closed field |
 | `Fusion/FusionSession.swift` | reads a session folder for fusion (intrinsics, distortion remap, gravity) |
 | `Fusion/FusionEngine.swift` | per-frame loop as in pipeline.py: prepare, pyramid, predict, coarse-to-fine ICP, integrate |
@@ -207,13 +216,13 @@ cd python && .venv/bin/python scripts/reconstruct.py ~/Downloads/20261207-153000
 | `Character/KeyStore.swift` | the Google API key, in the Keychain |
 | `Character/` (the rest) | shared with the Mac viewer: `Portrait` (the scene and its surfaces), face fit and mesh cutting (`Closeup`, `Expressions`, `Features`, `Mouth`), the rig (`Field`, `Handles`, `MouthParts`, `Puppet`), lip sync (`Speech`, `Performer`, `Visemes.bin`), `LineRecorder` |
 | `FacerFuse/main.swift` | macOS command-line wrapper around `Fusion/` (see above) |
-| `FacerTests/` | orientation table, depth-view rotation, selfie mesh + PLY size, marching cubes watertightness, STL, contour smoothing, every display style + exclusion, neck-cut height, stored volume round trip, presets, smoothing, detail-pass pose lookup and memory gate |
+| `FacerTests/` | orientation table, live picture (mapping and every look), head coverage, scan names, depth-view rotation, selfie mesh + PLY size, marching cubes watertightness, STL, contour smoothing, every display style + exclusion, neck-cut height, stored volume round trip, presets, smoothing, detail-pass pose lookup and memory gate |
 | `Config/Base.xcconfig` | bundle id and signing; includes the gitignored `Config/Local.xcconfig` |
 | `project.yml` | XcodeGen spec, including the Info.plist keys (camera, microphone, motion, file sharing) |
 
 ## Managing scans
 
-Use the sliders button in Scans to change layout, thumbnail style, sorting or the favorites filter.
+Use the sliders button in All scans to change layout, thumbnail style, sorting or the favorites filter.
 Select scans to see their total size. Export ZIP writes a single ZIP with one folder per local scan.
 Download cloud-only scans before exporting. Keep the app open while it packages or restores large scans.
 ZIP support uses ZIPFoundation 0.9.21 via Swift Package Manager.

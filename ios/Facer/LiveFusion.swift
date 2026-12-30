@@ -15,7 +15,8 @@ import simd
 
 final class LiveFusion {
     struct Frame {
-        var image: CGImage?
+        var pixels: [UInt32]      // FusionEngine.renderPreview, sensor orientation
+        var width: Int, height: Int
         var tracking: Bool
         var integrating: Bool
     }
@@ -55,11 +56,15 @@ final class LiveFusion {
             let center = (Double(c.x) * Double(width) / Double(ref.width), Double(c.y) * Double(height) / Double(ref.height))
             if table.count > 1 { remap = FusionSession.remapTable(lut: table, center: center, width: width, height: height) }
         }
+        prepare(FusionIntrinsics(fx: fx, fy: fy, cx: cx, cy: cy, width: width, height: height),
+                remap: remap ?? (0..<(width * height)).map { Int32($0) }, key: k)
+    }
+
+    func prepare(_ intrinsics: FusionIntrinsics, remap: [Int32], key k: String) {
         queue.async {
             guard self.key != k else { return }
             self.engine = nil
-            let fi = FusionIntrinsics(fx: fx, fy: fy, cx: cx, cy: cy, width: width, height: height)
-            self.engine = try? FusionEngine(intrinsics: fi, remap: remap ?? (0..<(width * height)).map { Int32($0) })
+            self.engine = try? FusionEngine(intrinsics: intrinsics, remap: remap)
             self.engine?.setTrackingMode(self.mode)
             self.engine?.setMaxDepth(self.depthLimit)
             self.key = self.engine == nil ? "" : k
@@ -84,14 +89,17 @@ final class LiveFusion {
 
     /// One depth frame (DepthFloat32, sensor orientation) with gravity in camera axes; `frame`:
     /// its index in the saved session; `gyro`: its attitude in camera axes (FusionEngine.add).
-    func push(_ map: CVPixelBuffer, frame: Int, gravityCamera: SIMD3<Double>?, gyro: GyroSample?, time: Double, display: DepthDisplay) {
+    func push(_ map: CVPixelBuffer, frame: Int, gravityCamera: SIMD3<Double>?, gyro: GyroSample?, time: Double) {
         let ok = lock.withLock { () -> Bool in
             if backlog >= maxBacklog { skipped += 1; return false }
             backlog += 1
             return true
         }
         guard ok else { return }
-        let depth = LiveFusion.copy(map)
+        fuse(LiveFusion.copy(map), frame: frame, gravityCamera: gravityCamera, gyro: gyro, time: time)
+    }
+
+    private func fuse(_ depth: [Float], frame: Int, gravityCamera: SIMD3<Double>?, gyro: GyroSample?, time: Double) {
         queue.async {
             defer { self.lock.withLock { self.backlog -= 1 } }
             guard let eng = self.engine else { return }
@@ -111,8 +119,7 @@ final class LiveFusion {
             let behind = self.lock.withLock { self.backlog > 1 }
             guard !behind, let onFrame = self.onFrame else { return }
             let (w, h) = eng.previewSize
-            let img = DepthColormap.oriented(eng.renderPreview(pose: eng.currentPose), w: w, h: h, display: display)
-            onFrame(Frame(image: img, tracking: self.lostRun < 3, integrating: eng.orbitDegrees == nil || eng.infos.last?.fused == true))
+            onFrame(Frame(pixels: eng.renderPreview(pose: eng.currentPose), width: w, height: h, tracking: self.lostRun < 3, integrating: eng.orbitDegrees == nil || eng.infos.last?.fused == true))
         }
     }
 

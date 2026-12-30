@@ -22,6 +22,7 @@ struct ScansView: View {
     @AppStorage("paintedThumbs") private var painted = false
     @AppStorage("scanSort") private var sort = ScanSort.newest
     @ObservedObject private var favorites = ScanFavorites.shared
+    @ObservedObject private var names = ScanNames.shared
     @State private var starsOnly = false
     @State private var selecting = false
     @State private var selected = Set<String>()
@@ -57,7 +58,7 @@ struct ScansView: View {
                                            description: Text(starsOnly ? "Star a scan to see it here." : "Your saved models will appear here."))
                 } else { collection }
             }
-            .background(Color.graphite.ignoresSafeArea())
+            .background(Color.fog.ignoresSafeArea())
             .navigationTitle(selecting ? "\(selection.count) selected" : starsOnly ? "Favorites" : "Scans")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbar }
@@ -101,8 +102,8 @@ struct ScansView: View {
             .fullScreenCover(item: $model, onDismiss: { Task { await reload() } }) { ModelView(scan: $0.scan, regenerate: $0.regenerate) }
         }
         .interactiveDismissDisabled(busy)
-        .tint(.seafoam)
-        .preferredColorScheme(.dark)
+        .tint(.ink)
+        .preferredColorScheme(.light)
         .task {
             await reload()
             while !Task.isCancelled {
@@ -169,7 +170,7 @@ struct ScansView: View {
             List(visible) { s in
                 row(s)
                     .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 8))
-                    .listRowBackground(favorites.names.contains(s.name) ? Color.yellow.opacity(0.055) : Color.clear)
+                    .listRowBackground(favorites.names.contains(s.name) ? Color.white.opacity(0.35) : Color.clear)
                     .swipeActions(edge: .leading, allowsFullSwipe: false) {
                         if !selecting { favoriteButton(s).tint(.yellow) }
                     }
@@ -200,7 +201,7 @@ struct ScansView: View {
                     .aspectRatio(list ? 0.85 : 1, contentMode: .fit)
                     .frame(width: list ? 58 : nil)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(starred ? Color.yellow.opacity(0.8) : .clear, lineWidth: 1.5))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(starred ? Color.ink : .clear, lineWidth: 1.5))
                     .overlay(alignment: .topLeading) {
                         if starred {
                             Image(systemName: "star.fill").font(.caption).foregroundStyle(.yellow)
@@ -208,18 +209,18 @@ struct ScansView: View {
                         }
                     }
                 VStack(alignment: .leading, spacing: 3) {
-                    if list { Text(s.name).font(.subheadline.bold()).lineLimit(1) }
-                    Text(ScanInfo.title(s.name)).font(list ? .caption : .subheadline.weight(.semibold)).lineLimit(1)
+                    if list { Text(names[s.name] ?? s.name).font(.subheadline.bold()).lineLimit(1) }
+                    Text(list ? ScanInfo.title(s.name) : names.title(s.name)).font(list ? .caption : .subheadline.weight(.semibold)).lineLimit(1)
                     HStack(spacing: 4) {
                         Text(s.size)
                         if s.cloud != .none || list {
                             Text("·")
-                            Text(s.location).foregroundStyle(s.cloud == .unavailable ? Color.orange : Color.seafoam)
+                            Text(s.location).foregroundStyle(s.cloud == .unavailable ? Color.signal : Color.ink)
                         }
                     }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     if list && !s.local { Text("0 bytes on iPhone").font(.caption2).foregroundStyle(.secondary) }
                     if s.compact { Text("Compact").font(.caption).foregroundStyle(.secondary) }
-                    if !s.finished { Text("Interrupted").font(.caption).foregroundStyle(.orange) }
+                    if !s.finished { Text("Interrupted").font(.caption).foregroundStyle(Color.signal) }
                 }.minimumScaleFactor(0.77)
                 if list { Spacer(minLength: 40) }
             }
@@ -231,8 +232,7 @@ struct ScansView: View {
             if selecting {
                 let checked = selected.contains(s.id)
                 Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                    .font(.title2).foregroundStyle(checked ? Color.seafoam : Color.white)
-                    .background(.black.opacity(0.55), in: Circle()).padding(10)
+                    .font(.title2).foregroundStyle(.white, checked ? Color.signal : Color.ink.opacity(0.35)).padding(10)
                     .allowsHitTesting(false)
             } else {
                 Menu { actions(s) } label: {
@@ -404,7 +404,7 @@ struct ScansView: View {
                 switch result {
                 case .success(let url):
                     exported = url
-                    if kind.lastCopy(s) { favorites.remove([s.name]) }
+                    if kind.lastCopy(s) { favorites.remove([s.name]); names.remove([s.name]) }
                 case .failure(let e): failures.append("\(s.name) — \(e.localizedDescription)")
                 }
                 if kind == .export { break }
@@ -439,7 +439,7 @@ private struct ScanPreview: View {
     @State private var image: UIImage?
 
     var body: some View {
-        Color.panel.overlay {
+        Color.shelfFloor.overlay {
             if let image { Image(uiImage: image).resizable().scaledToFill() }
             else { Image(systemName: scan.finished ? "cube" : "exclamationmark.triangle").font(.title2).foregroundStyle(.secondary) }
         }

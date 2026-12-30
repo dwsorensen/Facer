@@ -12,7 +12,9 @@ final class ModelScene {
     private(set) var target = SIMD3<Float>(0, 0, 0)
     private(set) var up = SIMD3<Float>(0, 1, 0)
     private(set) var radius: Float = 0.15
-    private var clay: SCNGeometry?
+    private(set) var clay: SCNGeometry?
+    /// Runs after each new mesh: the app's own materials and stand (Bust.swift).
+    var dress: ((ModelScene, FusedMesh) -> Void)?
     private var tinted: SCNGeometry?
 
     private var painted: SCNGeometry?
@@ -93,6 +95,7 @@ final class ModelScene {
         clay = c
         tinted = t
         node.geometry = coverage ? t : c
+        dress?(self, mesh)
         guard resetCamera else { return }
         var lo = SIMD3<Float>(repeating: .infinity), hi = SIMD3<Float>(repeating: -.infinity)
         // Sparse points at the edges of the capture volume should not frame the portrait.
@@ -112,7 +115,8 @@ final class ModelScene {
 
     /// Camera on a sphere round the target. azimuth 0 = the side the scan started from (the
     /// face), positive to the subject's left as seen from the front; degrees.
-    func setView(azimuth: Float, elevation: Float, distance: Float? = nil) {
+    func setView(azimuth: Float, elevation: Float, target: SIMD3<Float>? = nil, distance: Float? = nil) {
+        let target = target ?? self.target
         // world: y up (gravity), frame 0 looked along +z, so the face points to -z
         let fwd0 = simd_normalize(SIMD3<Float>(0, 0, -1) - up * simd_dot(SIMD3<Float>(0, 0, -1), up))
         let side = simd_normalize(simd_cross(up, fwd0))

@@ -29,6 +29,15 @@ final class ScanGuide {
 
     func isInRange(_ d: Float) -> Bool { d.isFinite && d >= nearLimit && d <= farLimit }
 
+    enum Cue { case none, closer, back, ready }
+
+    /// What to tell someone at distance `d`, with 1.5 cm of slack so it doesn't flicker at a limit.
+    func cue(_ d: Float, limit: Float, now: Cue) -> Cue {
+        guard d.isFinite, d > 0 else { return .none }
+        let near = nearLimit - (now == .back ? 0 : 0.015), far = min(farLimit, limit) + (now == .closer ? 0 : 0.015)
+        return d < near ? .back : d > far ? .closer : .ready
+    }
+
     func begin() {
         active = true
         yawStart = nil

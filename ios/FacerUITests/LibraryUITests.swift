@@ -5,19 +5,19 @@ final class LibraryUITests: XCTestCase {
         #if targetEnvironment(simulator)
         let app = XCUIApplication()
         app.launch()
-        let menu = app.buttons["Tracking mode"]
-        XCTAssertTrue(menu.waitForExistence(timeout: 8))
-        let initial = try XCTUnwrap(menu.value as? String)
-        XCTAssertTrue(["GPT", "Claude"].contains(initial))
-        for choice in [initial == "GPT" ? "Claude" : "GPT", initial] {
-            menu.tap()
-            let item = app.buttons[choice].firstMatch
-            XCTAssertTrue(item.waitForExistence(timeout: 4))
-            item.tap()
-            let match = NSPredicate(format: "value == %@", choice)
-            XCTAssertTrue(app.buttons.matching(match).firstMatch.waitForExistence(timeout: 4))
-            XCTAssertEqual(menu.value as? String, choice)
-        }
+        let settings = app.buttons["Camera settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 20))
+        settings.tap()
+        let gpt = app.buttons["GPT"].firstMatch, claude = app.buttons["Claude"].firstMatch
+        XCTAssertTrue(gpt.waitForExistence(timeout: 8))
+        app.swipeUp()                       // the sheet opens at half height
+        XCTAssertTrue(gpt.isSelected != claude.isSelected)
+        let first = gpt.isSelected ? gpt : claude, other = gpt.isSelected ? claude : gpt
+        saveScreen("Settings")
+        other.tap()
+        XCTAssertTrue(other.isSelected)
+        first.tap()
+        XCTAssertTrue(first.isSelected)
         #endif
     }
 
@@ -27,10 +27,7 @@ final class LibraryUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-sampleLibrary", "-scanList", "NO", "-scanSort", "Newest first"]
         app.launch()
-        let library = app.buttons["Scans"]
-        XCTAssertTrue(library.waitForExistence(timeout: 10))
-        saveScreen("Camera")
-        library.tap()
+        openLibrary(app)
         XCTAssertTrue(app.buttons["Select"].waitForExistence(timeout: 10))
         saveScreen("Grid")
         app.buttons["Scan Settings"].tap()
@@ -57,8 +54,7 @@ final class LibraryUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-sampleLibrary", "-scanList", "YES"]
         app.launch()
-        XCTAssertTrue(app.buttons["Scans"].waitForExistence(timeout: 10))
-        app.buttons["Scans"].tap()
+        openLibrary(app)
         let menu = app.buttons["Scan actions"].firstMatch
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
         menu.tap()
@@ -80,6 +76,17 @@ final class LibraryUITests: XCTestCase {
         #else
         throw XCTSkip("Synthetic library uses the simulator only.")
         #endif
+    }
+
+    /// Camera -> shelf -> all scans.
+    private func openLibrary(_ app: XCUIApplication) {
+        let heads = app.buttons["Your heads"]
+        XCTAssertTrue(heads.waitForExistence(timeout: 20))
+        saveScreen("Camera")
+        heads.tap()
+        XCTAssertTrue(app.buttons["Scan someone"].waitForExistence(timeout: 10))
+        saveScreen("Shelf")
+        app.buttons["All scans"].tap()
     }
 
     private func saveScreen(_ name: String) {

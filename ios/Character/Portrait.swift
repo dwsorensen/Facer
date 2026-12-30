@@ -24,7 +24,10 @@ final class Portrait {
     private var shape, rgb: SCNGeometry?
     private(set) var surface: Surface?
     /// The face rig, once something has moved the face. Draws the model from then on.
-    var puppet: Puppet?
+    var puppet: Puppet? {
+        // the inside of the resting head would show through an open mouth
+        didSet { model?.node.childNode(withName: "inside", recursively: false)?.isHidden = puppet != nil }
+    }
 
     init(mesh: FusedMesh) {
         let m = ModelScene(mesh: mesh)

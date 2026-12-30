@@ -22,30 +22,17 @@ import CoreVideo
 import UIKit
 import simd
 
-struct ScanSummary {
-    var name: String
-    var frames: Int
-    var seconds: Double
-    var degrees: Double
-    var depthLockFraction: Double   // fraction of saved frames with a usable depth reading in the centre
-}
-
 final class CaptureController: NSObject, ObservableObject {
     @Published var status = "Starting camera…"
     @Published var isRecording = false
-    @Published var savedFrames = 0
-    @Published var distance: Float?
-    @Published var lastSessionURL: URL?
-    @Published var lastSummary: ScanSummary?
-    @Published var depthImage: CGImage?
+    /// What the person in front of the camera should do (changes only when the answer does).
+    @Published private(set) var cue = ScanGuide.Cue.none
     @Published var cameraReady = false
     @Published private(set) var resolution = ScanResolution.selected
     @Published private(set) var colorSize = ""
     private var activeResolution = ScanResolution.selected // dataQueue
     private var reportedSize = false
     @Published var progressDegrees = 0.0
-    /// The model as it is being fused, seen from the phone (while recording).
-    @Published var liveImage: CGImage?
     @Published var liveTracking = true
     @Published var liveIntegrating = true
     /// Set when a recording stops: the scan whose model is being finished.
@@ -55,12 +42,14 @@ final class CaptureController: NSObject, ObservableObject {
     let motion = MotionRecorder()
     let guide = ScanGuide()
     let live = LiveFusion()
+    /// The live picture: depth frames and the growing model go straight to it, not through SwiftUI.
+    let relief = ReliefFeed()
 
     /// Keep every n-th synchronized frame (30 fps capture -> 15 fps on disk at n = 2).
     var keepEveryNth = 2
 
     private let sessionQueue = DispatchQueue(label: "headscan.session")
-    private let dataQueue = DispatchQueue(label: "headscan.data", qos: .userInitiated)
+    let dataQueue = DispatchQueue(label: "headscan.data", qos: .userInitiated)
     private let videoOutput = AVCaptureVideoDataOutput()
     private let depthOutput = AVCaptureDepthDataOutput()
     private var synchronizer: AVCaptureDataOutputSynchronizer?
@@ -77,33 +66,27 @@ final class CaptureController: NSObject, ObservableObject {
     private var recording = false
     private var rawCount = 0
     private var uiThrottle = 0
-    private var depthViewOn = false
-    private var depthStyle = DepthStyle(rawValue: UserDefaults.standard.string(forKey: "depthStyle") ?? "") ?? .tide
-    private var contour = ContourSettings.load()
+    private var shownCue = ScanGuide.Cue.none, shownDegrees = 0.0
     private var maxDepth = Float(AppSettings.maxDepth)
-    private var livePrepared = false
+    var livePrepared = false
+    var fusionProgress = false             // this scan's progress comes from the fusion, not the gyro
     private var cameraFromDevice = matrix_identity_double3x3
-    private var display = DepthDisplay(angle: 90, mirrored: true)
     private var orientationHint: OrientationHint?
-    private var snapshotRequest: ((DepthSnapshot?) -> Void)?
-    private var recStartT: Double?
-    private var recLastT = 0.0
-    private var recLockedFrames = 0
 
     override init() {
         super.init()
         live.onOrbit = { [weak self] degrees in
             self?.dataQueue.async { [weak self] in
-                guard let self, self.writer?.trackingMode == .gpt else { return }
+                guard let self, self.fusionProgress else { return }
                 self.guide.updateProgress(degrees)
             }
         }
         live.onFrame = { [weak self] f in
-            DispatchQueue.main.async {
-                guard let self, self.isRecording else { return }
-                self.liveImage = f.image
-                self.liveTracking = f.tracking
-                self.liveIntegrating = f.integrating
+            guard let self else { return }
+            self.relief.push(model: f.pixels, width: f.width, height: f.height)
+            DispatchQueue.main.async {        // publish changes only
+                if self.liveTracking != f.tracking { self.liveTracking = f.tracking }
+                if self.liveIntegrating != f.integrating { self.liveIntegrating = f.integrating }
             }
         }
     }
@@ -111,6 +94,9 @@ final class CaptureController: NSObject, ObservableObject {
     // MARK: setup
 
     func start() {
+        #if DEBUG && targetEnvironment(simulator)
+        if startReplay() { return }
+        #endif
         motion.start()
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -145,7 +131,6 @@ final class CaptureController: NSObject, ObservableObject {
     func chooseResolution(_ mode: ScanResolution) {
         guard cameraReady, !isRecording, resolution != mode, let device else { return }
         cameraReady = false
-        depthImage = nil
         colorSize = ""
         status = "Changing resolution…"
         sessionQueue.async {
@@ -261,7 +246,7 @@ final class CaptureController: NSObject, ObservableObject {
             let hint = OrientationHint(captureAngle: Int(rc.videoRotationAngleForHorizonLevelCapture.rounded()),
                                        previewAngle: Int(angle.rounded()), previewMirrored: mirrored)
             self.dataQueue.async {
-                self.display = d
+                self.relief.display = d
                 self.orientationHint = hint
             }
         }
@@ -277,47 +262,29 @@ final class CaptureController: NSObject, ObservableObject {
 
     // MARK: UI hooks
 
-    func setDepthStyle(_ style: DepthStyle, contour: ContourSettings) {
-        dataQueue.async { self.depthStyle = style; self.contour = contour }
-    }
-
     /// "Exclude beyond" (metres): the depth view and the fusion ignore anything further.
     func setMaxDepth(_ d: Double) {
+        relief.limit = Float(d)
         dataQueue.async { self.maxDepth = Float(d) }
-    }
-
-    func setDepthView(_ on: Bool) {
-        dataQueue.async {
-            self.depthViewOn = on
-            if !on { DispatchQueue.main.async { self.depthImage = nil } }
-        }
-    }
-
-    /// Grab the next synchronized depth + colour frame (for the 3D selfie).
-    func takeSnapshot(_ completion: @escaping (DepthSnapshot?) -> Void) {
-        dataQueue.async { self.snapshotRequest = completion }
     }
 
     // MARK: recording
 
     func toggleRecording(mode: TrackingMode) {
+        #if DEBUG && targetEnvironment(simulator)
+        if toggleReplay(mode) { return }
+        #endif
         dataQueue.async {
             if self.recording {
                 self.recording = false
+                self.fusionProgress = false
                 let w = self.writer
                 self.writer = nil
                 self.guide.finished()
                 if let w { PendingModels.shared.begin(w.root) }
-                let summary = ScanSummary(name: w?.root.lastPathComponent ?? "",
-                                          frames: w?.frameCount ?? 0,
-                                          seconds: self.recStartT.map { self.recLastT - $0 } ?? 0,
-                                          degrees: self.guide.progressDegrees,
-                                          depthLockFraction: Double(self.recLockedFrames) / Double(max(w?.frameCount ?? 0, 1)))
                 w?.finish { url, err in
                     DispatchQueue.main.async {
                         self.isRecording = false
-                        self.lastSessionURL = url
-                        self.lastSummary = err == nil ? summary : nil
                         self.status = err.map { "Save failed: \($0)" } ?? "Saved \(url?.lastPathComponent ?? "")"
                     }
                 }
@@ -334,18 +301,15 @@ final class CaptureController: NSObject, ObservableObject {
                     self.cameraFromDevice = simd_double3x3(rows: cfd.map { SIMD3($0[0], $0[1], $0[2]) })
                     self.live.begin(maxDepth: maxDepth, mode: mode)
                     self.rawCount = 0
-                    self.recStartT = nil
-                    self.recLockedFrames = 0
                     self.recording = true
+                    self.fusionProgress = mode == .gpt
                     self.guide.begin()
+                    self.relief.push(model: nil)
                     DispatchQueue.main.async {
-                        self.liveImage = nil
                         self.liveTracking = true
                         self.liveIntegrating = mode == .claude
                         self.isRecording = true
-                        self.savedFrames = 0
                         self.progressDegrees = 0
-                        self.lastSummary = nil
                         self.status = "Recording"
                     }
                 } catch {
@@ -402,11 +366,7 @@ extension CaptureController: AVCaptureDataOutputSynchronizerDelegate {
             let size = "\(CVPixelBufferGetWidth(colorBuffer))×\(CVPixelBufferGetHeight(colorBuffer))"
             DispatchQueue.main.async { self.colorSize = size }
         }
-        if let req = snapshotRequest {
-            snapshotRequest = nil
-            let snap = DepthSnapshot.make(depth: depth, color: colorBuffer, display: display)
-            DispatchQueue.main.async { req(snap) }
-        }
+        relief.push(depth.depthDataMap)
 
         // live cues, every frame, recording or not
         let stats = DepthStats.measure(depth.depthDataMap)
@@ -420,36 +380,32 @@ extension CaptureController: AVCaptureDataOutputSynchronizerDelegate {
             DispatchQueue.main.async { self.cameraReady = true }
         }
 
-        uiThrottle += 1
-        if depthViewOn, !recording, uiThrottle % 2 == 0 {
-            let img = DepthColormap.image(depth.depthDataMap, display: display, style: depthStyle, contour: contour,
-                                          maxDepth: maxDepth)
-            DispatchQueue.main.async { self.depthImage = img }
-        }
-        if uiThrottle % 5 == 0 {
-            let d = stats.centerMedian
-            let deg = guide.progressDegrees
-            DispatchQueue.main.async {
-                self.distance = d.isFinite && d > 0 ? d : nil
-                self.progressDegrees = deg
-            }
-        }
+        report(stats.centerMedian)
 
         guard recording, let writer else { return }
         rawCount += 1
         guard rawCount % keepEveryNth == 0 else { return }
-        if recStartT == nil { recStartT = t }
-        recLastT = t
-        if stats.centerMedian.isFinite { recLockedFrames += 1 }
         writer.append(depthData: depth, color: colorBuffer, time: t, motion: m)
         var gCam: SIMD3<Double>?
         if let g = m?.gravity, simd_length(g) > 0 { gCam = simd_normalize(cameraFromDevice * g) }
         // the same attitude and time the session saves for this frame (FusionSession.gyro)
         let gyro = m.map { GyroSample(R: simd_double3x3($0.quaternion) * cameraFromDevice.transpose, t: t) }
-        live.push(depth.depthDataMap, frame: writer.frameCount - 1, gravityCamera: gCam, gyro: gyro, time: t, display: display)
-        if writer.frameCount % 5 == 0 {
-            let n = writer.frameCount
-            DispatchQueue.main.async { self.savedFrames = n }
+        live.push(depth.depthDataMap, frame: writer.frameCount - 1, gravityCamera: gCam, gyro: gyro, time: t)
+    }
+
+    /// Tell the screen about distance and progress, only when what it shows would change.
+    func report(_ distance: Float) {
+        uiThrottle += 1
+        guard uiThrottle % 3 == 0 else { return }
+        let next = guide.cue(distance, limit: maxDepth, now: shownCue)
+        if next != shownCue {
+            shownCue = next
+            DispatchQueue.main.async { self.cue = next }
+        }
+        let degrees = guide.progressDegrees
+        if abs(degrees - shownDegrees) >= 2.5 {
+            shownDegrees = degrees
+            DispatchQueue.main.async { self.progressDegrees = degrees }
         }
     }
 }

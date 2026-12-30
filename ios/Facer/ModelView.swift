@@ -52,7 +52,7 @@ final class ModelEditor: ObservableObject {
             phase = .done
             compact = ModelStore.isCompact(scan)
             if case .failure(let error) = result { editError = "Raw scan kept. " + error.localizedDescription }
-            else { portrait?.photo = nil; select(.color, automatic: true) }
+            else { portrait?.photo = nil; if display.painted { select(.color, automatic: true) } }
         }
     }
     @Published private(set) var settings = AppSettings.mesh
@@ -141,8 +141,9 @@ final class ModelEditor: ObservableObject {
             let scan = self.scan
             if let (m, i) = await Task.detached(priority: .userInitiated, operation: { ModelStore.load(scan) }).value {
                 guard !Task.isCancelled else { return }
-                show(m, i)
-                select(.color, automatic: true)
+                await show(m, i)
+                guard !Task.isCancelled else { return }
+                repaint()
                 settings = i.settings ?? .python
                 phase = .done
             } else if compact {
@@ -153,12 +154,44 @@ final class ModelEditor: ObservableObject {
         }
     }
 
-    private func show(_ m: FusedMesh, _ i: ModelInfo) {
+    /// Which directions are still open (while the model is as scanned).
+    @Published private(set) var coverage: HeadCoverage?
+
+    private func show(_ m: FusedMesh, _ i: ModelInfo) async {
+        let first = portrait == nil
+        // a million triangles take a moment to pack: not on the main thread
+        let (made, open) = await Task.detached(priority: .userInitiated) { () -> (Portrait?, HeadCoverage?) in
+            let p = first ? Portrait(mesh: m) : nil
+            if let scene = p?.model {
+                scene.scene.background.contents = CGColor(gray: 0, alpha: 0)
+                scene.dress = { PlinthStand.dress($0, frame: BustFrame($1), cut: false) }
+                scene.dress?(scene, m)
+            }
+            return (p, m.isPreview ? HeadCoverage(m) : nil)
+        }.value
+        guard !Task.isCancelled else { return }
         actor.forget()
-        if let portrait { portrait.replace(mesh: m) } else { portrait = Portrait(mesh: m) }
+        if let made { portrait = made } else { portrait?.replace(mesh: m) }
         actor.portrait = portrait
         mesh = m
         info = i
+        coverage = open
+    }
+
+    /// Models open in clay unless the last one was left painted.
+    private func repaint() { if UserDefaults.standard.bool(forKey: "openPainted") { select(.color, automatic: true) } }
+
+    func paint() {
+        let on = !display.painted
+        UserDefaults.standard.set(on, forKey: "openPainted")
+        select(on ? .color : .clay)
+    }
+
+    /// Close the openings and flatten the base, or go back to the surface as scanned.
+    func fill(_ on: Bool) {
+        var s = settings
+        s.preview = !on
+        apply(s)
     }
 
     /// Fuse every saved frame again.
@@ -196,8 +229,9 @@ final class ModelEditor: ObservableObject {
             case .success(let (m, i, v)):
                 self.settings = s
                 self.volume = v
-                self.show(m, i)
-                self.select(.color, automatic: true)
+                await self.show(m, i)
+                guard !Task.isCancelled else { return }
+                self.repaint()
                 self.phase = .done
             case .failure(let e):
                 if self.mesh != nil {
@@ -244,7 +278,7 @@ final class ModelEditor: ObservableObject {
             }.value
             guard !Task.isCancelled, self.settings == s else { return }
             switch r {
-            case .success(let (m, i)): self.show(m, i)
+            case .success(let (m, i)): await self.show(m, i)
             case .failure(let e): self.editError = "\(e)"
             }
         }
@@ -268,12 +302,18 @@ struct ModelView: View {
     let scan: URL
     let regenerate: Bool
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var editor: ModelEditor
+    @StateObject private var turntable = Turntable()
     @ObservedObject private var favorites = ScanFavorites.shared
+    @ObservedObject private var names = ScanNames.shared
     @State private var adjusting = false
     @State private var animating = false
-    @Environment(\.scenePhase) private var scenePhase
     @State private var confirmingCompact = false
+    @State private var printing = false
+    @State private var shareWhenFilled = false
+    @State private var renaming = false
 
     init(scan: URL, regenerate: Bool = false) {
         self.regenerate = regenerate
@@ -281,156 +321,126 @@ struct ModelView: View {
         _editor = StateObject(wrappedValue: ModelEditor(scan: scan))
     }
 
+    private var name: String { scan.lastPathComponent }
+    private var sheetUp: Bool { adjusting || animating }
+
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            PlinthRoom(horizon: 0.58)
             switch editor.phase {
             case .done:
                 if let portrait = editor.portrait {
-                    ModelSceneView(portrait: portrait, actor: editor.actor)
+                    ModelSceneView(portrait: portrait, actor: editor.actor, turntable: turntable)
                         .ignoresSafeArea()
-                        .overlay(alignment: .bottom) {
-                            // no hard edge beside a sheet's rounded corners
-                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                                .frame(height: 70).opacity(adjusting || animating ? 1 : 0).allowsHitTesting(false)
-                        }
                         // keep the model above the sheets
                         .padding(.bottom, adjusting ? 230 : animating ? AnimateSheet.height - 20 : 0)
-                        .animation(.spring(response: 0.35, dampingFraction: 0.9), value: adjusting || animating)
-                        .overlay(alignment: .top) {
-                            if let message = editor.painting {
-                                HStack {
-                                    ProgressView().tint(.seafoam)
-                                    Text(message).font(.footnote.monospacedDigit())
-                                    Button("Cancel") { editor.select(.clay) }
-                                }.padding(12).background(.ultraThinMaterial, in: Capsule()).padding(.top, 64)
-                            } else if editor.remeshing {
-                                ProgressView().tint(.seafoam).padding(10).background(.ultraThinMaterial, in: Circle()).padding(.top, 64)
-                            } else {
-                                HandleReadout(actor: editor.actor).padding(.top, 64)
-                            }
-                        }
+                        .animation(.spring(response: 0.35, dampingFraction: 0.9), value: sheetUp)
+                        .onAppear { turntable.enter(portrait, reduceMotion: reduceMotion) }
+                        .onChange(of: sheetUp) { turntable.frame(animating ? .face : adjusting ? .whole : .page) }
                 }
-            case .failed(let msg):
-                VStack(spacing: 14) {
-                    Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
-                    Text(msg).multilineTextAlignment(.center).foregroundStyle(.secondary)
-                    if !editor.compact { Button("Try Again") { editor.rebuild() }.buttonStyle(.bordered) }
+            case .failed(let message):
+                VStack(spacing: 18) {
+                    Text(message).font(.title3.weight(.medium)).multilineTextAlignment(.center)
+                    if !editor.compact { Button("Try Again") { editor.rebuild() }.buttonStyle(PillStyle()) }
                 }
                 .padding(32)
             default:
                 progress
             }
-        }
-        .overlay(alignment: .top) { topBar }
-        .overlay(alignment: .bottom) {
-            if editor.phase == .done {
-                VStack(spacing: 10) {
-                    AnimateButton(actor: editor.actor) { animating = true }
-                        .disabled(editor.remeshing || editor.painting != nil)
-                    bottomBar
-                }
+            VStack(spacing: 0) {
+                topBar
+                status.padding(.top, 8)
+                Spacer(minLength: 0)
+                if editor.phase == .done { bottom.opacity(sheetUp ? 0 : 1).allowsHitTesting(!sheetUp).accessibilityHidden(sheetUp) }
             }
         }
-        .tint(.seafoam)
-        .preferredColorScheme(.dark)
-        .sheet(isPresented: $adjusting) {
-            AdjustSheet(editor: editor)
-                .tint(.seafoam)
-                .presentationDetents([.height(250), .medium])
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                .presentationBackground(Color.panel)
-                .presentationCornerRadius(28)
-        }
+        .foregroundStyle(Color.ink)
+        .tint(.ink)
+        .preferredColorScheme(.light)
+        .sheet(isPresented: $adjusting) { AdjustSheet(editor: editor).inkSheet([.height(250), .medium], through: .medium) }
         .sheet(isPresented: $animating, onDismiss: { editor.actor.finishRecording() }) {
-            AnimateSheet(actor: editor.actor)
-                .tint(.seafoam)
-                .presentationDetents([.height(AnimateSheet.height), .large])
-                .presentationBackgroundInteraction(.enabled(upThrough: .height(AnimateSheet.height)))
-                .presentationBackground(Color.panel)
-                .presentationCornerRadius(28)
+            AnimateSheet(actor: editor.actor).inkSheet([.height(AnimateSheet.height), .large], through: .height(AnimateSheet.height))
         }
         .onChange(of: scenePhase) { _, phase in if phase == .background { editor.actor.suspend() } }
+        .onChange(of: editor.remeshing) { _, busy in
+            guard !busy, shareWhenFilled else { return }
+            shareWhenFilled = false
+            if editor.editError == nil, editor.phase == .done, !editor.settings.preview { editor.share() }
+        }
         .sheet(item: $editor.sharing, onDismiss: editor.cleanExport) { ActivityView(items: [$0.url]) }
+        .confirmationDialog("This model is still open", isPresented: $printing, titleVisibility: .visible) {
+            Button("Fill It In and Share") { shareWhenFilled = true; editor.fill(true) }
+            Button("Share as Scanned") { editor.share() }
+        } message: { Text("A printer needs a closed shape with a flat base.") }
         .confirmationDialog("Save Model & Delete Raw Scan?", isPresented: $confirmingCompact, titleVisibility: .visible) {
             Button("Delete Raw Scan", role: .destructive) { editor.convert() }
         } message: { Text(CompactScan.warning) }
         .alert("Scan", isPresented: Binding(get: { editor.editError != nil }, set: { if !$0 { editor.editError = nil } })) {
             Button("OK") {}
         } message: { Text(editor.editError ?? "") }
+        .modifier(RenameAlert(scan: name, shown: $renaming))
         .task { editor.open(regenerate: regenerate) }
         .onDisappear { editor.cancel() }
     }
 
+    // MARK: top
+
     private var topBar: some View {
         HStack {
-            GlassButton(icon: "xmark") { editor.cancel(); dismiss() }
+            IconButton(icon: "chevron.left", label: "Back") { editor.cancel(); dismiss() }
             Spacer()
-            Text(ScanInfo.title(scan.lastPathComponent))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.9))
+            Button { renaming = true } label: { Text(names.title(name)).font(.title3.weight(.semibold)).lineLimit(1) }
+                .buttonStyle(.plain).accessibilityHint("Changes the name")
             Spacer()
-            let starred = favorites.names.contains(scan.lastPathComponent)
-            Button { favorites.toggle(scan.lastPathComponent) } label: {
-                Image(systemName: starred ? "star.fill" : "star")
-                    .foregroundStyle(starred ? Color.yellow : Color.white)
-                    .frame(width: 44, height: 44).background(.ultraThinMaterial, in: Circle())
-            }.accessibilityLabel(starred ? "Remove favorite" : "Favorite")
-            if editor.preparingSTL {
-                ProgressView().frame(width: 44, height: 44)
-            } else if editor.phase == .done {
-                Button { editor.share() } label: { GlassLabel(icon: "square.and.arrow.up") }
-                    .disabled(editor.remeshing).accessibilityLabel("Share STL")
-            } else {
-                Color.clear.frame(width: 44, height: 44)
-            }
+            if editor.preparingSTL { ProgressView().frame(width: 44, height: 44) }
+            else if editor.phase == .done { more }
+            else { Color.clear.frame(width: 44, height: 44) }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
         .padding(.top, 6)
     }
 
-    private var bottomBar: some View {
-        HStack(spacing: 4) {
-            Picker("Surface", selection: Binding(get: { editor.display }, set: { editor.select($0) })) {
-                ForEach(Surface.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
-            }
-            .pickerStyle(.segmented)
-            .disabled(editor.remeshing)
-            Button { adjusting = true } label: {
-                Image(systemName: "slider.horizontal.3").frame(width: 40, height: 44)
-            }.foregroundStyle(.white).accessibilityLabel("Adjust")
-            Menu {
-                if let i = editor.info {
-                    Section(details(i)) {}
+    /// What is going on, only while something is.
+    @ViewBuilder private var status: some View {
+        if editor.phase == .done {
+            if let message = editor.painting {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(message).font(.footnote.monospacedDigit())
+                    Button("Cancel") { editor.select(.clay) }.font(.footnote.weight(.semibold))
                 }
-                if editor.compact {
-                    Label("Compact model", systemImage: "cube")
-                } else {
-                    Button { editor.rebuild(using: AppSettings.mesh) } label: {
-                        Label("Regenerate Model", systemImage: "arrow.clockwise")
-                    }.disabled(editor.remeshing || adjusting)
-                    if !editor.settings.preview {
-                        Button("Rebuild with Adjustments") { editor.rebuild() }
-                            .disabled(editor.remeshing || adjusting)
-                    }
-                    Button(role: .destructive) { confirmingCompact = true } label: {
-                        Label(ScanAction.compact.rawValue, systemImage: "cube")
-                    }.disabled(editor.remeshing || adjusting || editor.painting != nil)
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 40, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .foregroundStyle(.white).accessibilityLabel("Model actions")
+                .padding(.horizontal, 16).frame(height: 38).background(.white, in: Capsule())
+            } else { HandleReadout(actor: editor.actor) }
         }
-        .disabled(editor.preparingSTL)
-        .padding(4)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.08)))
-        .padding(.horizontal, 12)
-        .padding(.bottom, 12)
+    }
+
+    private var more: some View {
+        Menu {
+            Button { renaming = true } label: { Label("Rename", systemImage: "pencil") }
+            let starred = favorites.names.contains(name)
+            Button { favorites.toggle(name) } label: {
+                Label(starred ? "Remove Favorite" : "Favorite", systemImage: starred ? "star.slash" : "star")
+            }
+            Picker(selection: Binding(get: { editor.display }, set: { editor.select($0) })) {
+                ForEach(Surface.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            } label: { Label("Surface", systemImage: "circle.lefthalf.filled") }
+                .pickerStyle(.menu).disabled(editor.remeshing)
+            Button { adjusting = true } label: { Label("Adjust", systemImage: "slider.horizontal.3") }
+            Divider()
+            if editor.compact {
+                Label("Compact model", systemImage: "cube")
+            } else {
+                Button { editor.rebuild(using: AppSettings.mesh) } label: { Label("Regenerate Model", systemImage: "arrow.clockwise") }
+                    .disabled(editor.remeshing)
+                if !editor.settings.preview {
+                    Button("Rebuild with Adjustments") { editor.rebuild() }.disabled(editor.remeshing)
+                }
+                Button(role: .destructive) { confirmingCompact = true } label: { Label(ScanAction.compact.rawValue, systemImage: "cube") }
+                    .disabled(editor.remeshing || editor.painting != nil)
+            }
+            if let i = editor.info { Section(details(i)) {} }
+        } label: { IconLabel(icon: "ellipsis") }
+            .accessibilityLabel("Model actions")
     }
 
     private func details(_ i: ModelInfo) -> String {
@@ -443,52 +453,117 @@ struct ModelView: View {
             + (i.detailVoxelMM.map { String(format: "%.2f mm grid", $0) } ?? "1.5 mm grid (live)")
     }
 
-    private var progress: some View {
-        VStack(spacing: 20) {
-            ZStack {
-                Circle().stroke(Color.seafoam.opacity(0.12), lineWidth: 6)
-                Circle()
-                    .trim(from: 0, to: busy ? editor.fraction : 1)
-                    .stroke(Color.seafoam, style: StrokeStyle(lineWidth: 6, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .opacity(busy ? 1 : 0)
-                    .animation(.linear(duration: 0.15), value: editor.fraction)
-                if busy {
-                    Text("\(Int(editor.fraction * 100))%")
-                        .font(.system(size: 34, weight: .semibold, design: .rounded).monospacedDigit())
+    // MARK: bottom
+
+    private var open: Bool { editor.settings.preview }
+
+    private var bottom: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            TurnDial(turntable: turntable, coverage: open ? editor.coverage : nil)
+                .frame(height: 48)
+                .padding(.horizontal, -24)
+            HStack(spacing: 12) {
+                Button { if let gap = editor.coverage?.gap, open { turntable.turn(to: Float(gap.centre)) } } label: {
+                    Text(message).font(.title3.weight(.semibold)).multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(open && editor.coverage?.gap != nil ? "Turns the head to the opening" : "")
+                Spacer(minLength: 0)
+                if editor.remeshing { ProgressView().frame(width: 50, height: 50) }
+                else if open {
+                    Button("Fill it in") { editor.fill(true) }
+                        .buttonStyle(PillStyle(kind: editor.coverage?.isWhole == true ? .white : .signal)).fixedSize()
                 } else {
-                    ProgressView().controlSize(.large).tint(.seafoam)
+                    Button("Open it again") { editor.fill(false) }.buttonStyle(PillStyle(kind: .white)).fixedSize()
                 }
             }
-            .frame(width: 120, height: 120)
-            if editor.phase == .finishing {
-                TimelineView(.periodic(from: .now, by: 0.4)) { _ in
-                    if let message = PendingModels.shared.message(scan) {
-                        Text(message)
-                    } else if let fraction = PendingModels.shared.fraction(scan), fraction < 0.995 {
-                        ProgressView("Refining detail · \(Int(fraction*100))%", value: fraction)
-                            .frame(width: 220).tint(.seafoam)
-                    } else {
-                        Text(phaseText)
-                    }
-                }
-                .font(.subheadline).foregroundStyle(.secondary)
-            } else {
-                Text(phaseText).font(.subheadline).foregroundStyle(.secondary)
+            .frame(minHeight: 60)
+            bar
+        }
+        .padding(.horizontal, 24)
+        .padding(.bottom, 8)
+        .disabled(editor.preparingSTL)
+    }
+
+    private var message: String {
+        if editor.remeshing { return open ? "Opening" : "Filling it in" }
+        return open ? (editor.coverage?.note ?? " ") : "Closed all round"
+    }
+
+    private var bar: some View {
+        HStack(spacing: 0) {
+            Button { editor.paint() } label: {
+                Text(editor.display.painted ? "Clay" : "Paint").frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
             }
+            .disabled(editor.remeshing || editor.painting != nil)
+            TalkButton(actor: editor.actor) { animating = true }.disabled(editor.remeshing || editor.painting != nil)
+            Button { if open { printing = true } else { editor.share() } } label: {
+                Text("Print").frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
+            }
+            .disabled(editor.remeshing)
+        }
+        .buttonStyle(.plain)
+        .font(.body.weight(.semibold))
+        .foregroundStyle(.white)
+        .frame(height: 64)
+        .background(Color.ink, in: Capsule())
+    }
+
+    // MARK: progress
+
+    private var progress: some View {
+        TimelineView(.periodic(from: .now, by: 0.4)) { _ in
+            let fraction = fraction
+            VStack(spacing: 22) {
+                ZStack {
+                    TickCircle(fraction: fraction)
+                    if let fraction {
+                        Text("\(Int(fraction * 100))%").font(.system(size: 34, weight: .semibold).monospacedDigit())
+                    } else if editor.phase != .loading { ProgressView().controlSize(.large) }
+                }
+                .frame(width: 150, height: 150)
+                .opacity(editor.phase == .loading ? 0 : 1)
+                Text(phaseText).font(.title3.weight(.medium)).multilineTextAlignment(.center)
+            }
+            .padding(.horizontal, 40)
         }
     }
 
-    private var busy: Bool { editor.phase == .fusing || editor.phase == .refining }
+    private var fraction: Double? {
+        switch editor.phase {
+        case .fusing, .refining: return editor.fraction
+        case .finishing: return PendingModels.shared.fraction(scan).flatMap { $0 < 0.995 ? $0 : nil }
+        default: return nil
+        }
+    }
 
     private var phaseText: String {
         switch editor.phase {
         case .refining: return "Refining detail"
-        case .finishing: return "Finishing model"
-        case .meshing: return "Building surface"
+        case .finishing: return PendingModels.shared.message(scan) ?? (fraction == nil ? "Finishing the model" : "Refining detail")
+        case .meshing: return "Building the surface"
         case .fusing: return editor.total > 0 ? "Fusing \(editor.done) of \(editor.total)" : "Starting"
-        default: return ""
+        default: return " "
         }
+    }
+}
+
+/// A ring of ticks that fills.
+struct TickCircle: View {
+    var fraction: Double?
+    var body: some View {
+        Canvas { c, s in
+            let r = s.width / 2 - 2, n = 72
+            for i in 0..<n {
+                let a = Double(i) / Double(n) * 2 * .pi - .pi / 2, on = Double(i) < (fraction ?? 0) * Double(n)
+                var p = Path()
+                p.move(to: CGPoint(x: s.width / 2 + (r - (on ? 12 : 8)) * cos(a), y: s.height / 2 + (r - (on ? 12 : 8)) * sin(a)))
+                p.addLine(to: CGPoint(x: s.width / 2 + r * cos(a), y: s.height / 2 + r * sin(a)))
+                c.stroke(p, with: .color(.ink.opacity(on ? 1 : 0.25)), style: StrokeStyle(lineWidth: on ? 2.4 : 1.6, lineCap: .round))
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -510,7 +585,7 @@ struct AdjustSheet: View {
                     Toggle(isOn: $s.preview) {
                         Text("Match live view").font(.subheadline.weight(.semibold))
                     }
-                    .tint(.seafoam)
+                    .tint(.ember)
                     Text(s.preview
                          ? "Keep the surface as scanned. Unseen areas stay open, so the model needs work before printing."
                          : "Fill gaps, flatten the base and smooth the surface.")
@@ -536,7 +611,7 @@ struct AdjustSheet: View {
     @ViewBuilder private var finishControls: some View {
                 VStack(alignment: .leading, spacing: 6) {
                     row("Base", value: String(format: "%.0f cm below crown", s.neckCutCM))
-                    Slider(value: $s.neckCutCM, in: 15...44, step: 1).tint(.seafoam)
+                    Slider(value: $s.neckCutCM, in: 15...44, step: 1).tint(.ember)
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Smoothing").font(.subheadline.weight(.semibold))
@@ -570,7 +645,7 @@ struct AdjustSheet: View {
                     .padding(.top, 10)
                 }
                 .font(.subheadline.weight(.semibold))
-                .tint(.seafoam)
+                .tint(.ember)
     }
 
     private func intBinding(_ k: WritableKeyPath<MeshSettings, Int>) -> Binding<Double> {
@@ -588,28 +663,10 @@ struct AdjustSheet: View {
     private func slider(_ title: String, _ v: Binding<Double>, _ r: ClosedRange<Double>, _ step: Double, _ label: String, note: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             row(title, value: label)
-            Slider(value: v, in: r, step: step).tint(.seafoam)
+            Slider(value: v, in: r, step: step).tint(.ember)
             Text(note).font(.caption).foregroundStyle(.secondary)
         }
     }
-}
-
-struct GlassLabel: View {
-    let icon: String
-    var body: some View {
-        Image(systemName: icon)
-            .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 44, height: 44)
-            .background(.ultraThinMaterial, in: Circle())
-            .overlay(Circle().strokeBorder(.white.opacity(0.08)))
-    }
-}
-
-struct GlassButton: View {
-    let icon: String
-    let action: () -> Void
-    var body: some View { Button(action: action) { GlassLabel(icon: icon) } }
 }
 
 /// The model, turned with the system camera gestures. A touch that starts on a control point
@@ -617,6 +674,7 @@ struct GlassButton: View {
 struct ModelSceneView: UIViewRepresentable {
     let portrait: Portrait
     let actor: FaceActor
+    let turntable: Turntable
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         let actor: FaceActor
@@ -669,7 +727,10 @@ struct ModelSceneView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView()
-        view.backgroundColor = .black
+        view.backgroundColor = .clear          // the room shows behind
+        view.isOpaque = false
+        view.preferredFramesPerSecond = 60
+        view.delegate = turntable
         view.antialiasingMode = .multisampling4X
         view.allowsCameraControl = true
         view.scene = portrait.scene
@@ -679,6 +740,7 @@ struct ModelSceneView: UIViewRepresentable {
         c.worldUp = SCNVector3(portrait.up)
         c.target = SCNVector3(portrait.target)
         c.inertiaEnabled = true
+        turntable.view = view
         let drag = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.drag))
         drag.minimumPressDuration = 0
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.reset))
@@ -703,7 +765,7 @@ struct DetailGridSetting: View {
                     .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
             Slider(value: Binding(get: { mm <= 0 ? 1.5 : mm }, set: { mm = $0 >= 1.5 ? 0 : $0 }), in: 0.5...1.5, step: 0.05)
-                .tint(.seafoam)
+                .tint(.ember)
             Text("After a scan, every frame is aligned again and fused on this grid. Finer shows more detail and needs more memory; if the phone is short, a coarser grid is used. Off (right end): keep the live 1.5 mm model. Applies to Rebuild with Adjustments.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
