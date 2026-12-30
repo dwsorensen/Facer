@@ -2,6 +2,8 @@
 // again to the finished model, using only points near the head (shoulders, hood and chair move
 // relative to it), frames that still fit badly are dropped, and the rest are fused into a finer
 // volume cropped to the person. A second round registers to that sharper model and fuses again.
+// Before the first fusion, short segments of the scan are aligned to each other (SegmentAlign):
+// single frames follow whatever model they are aligned to, including its drift.
 //
 // The live (coarse, 1.5 mm) volume does the tracking while recording; this pass is where the
 // detail comes from: 1.5 mm voxels leave visible terraces on smooth skin, 0.75 mm don't.
@@ -20,6 +22,7 @@ enum DetailPass {
         var poses: [simd_double4x4] = []   // per frame, after the last round
         var rmsMM: [Double] = []           // per frame, last round's head-only fit (inf: lost)
         var fused: [Bool] = []             // per frame, whether the last round fused it
+        var segments = SegmentAlign.Info() // how far the scan's segments were moved to agree
         var gyroDropped = 0                // last round: re-alignments the gyro check turned away
     }
 
@@ -108,10 +111,13 @@ enum DetailPass {
     /// `depthBelowCrown`: how far down the person the fine box reaches (the neck cut plus a
     /// margin; the editor's base can go lower, the mesh then ends at the box). `memoryBudget`:
     /// bytes the pass may use at peak (nil: no limit); the voxel grows until it fits, and the
-    /// pass throws if that would be no finer than the coarse volume.
+    /// pass throws if that would be no finer than the coarse volume. `segmentSeconds`: length of the
+    /// segments aligned to each other (0: off). `heldOut`: frames to align but never fuse or use to
+    /// correct others, to measure the pass on frames it did not see (facerfuse --hold-out).
     static func run(session s: FusionSession, coarse: FusionEngine, frames: [Int], poses: [simd_double4x4], ok: [Bool],
                     voxel requested: Double, depthBelowCrown: Double = 0.46, memoryBudget: Int? = nil,
                     passes: Int = 2, maxDepth: Double? = nil, roiRadius: Double = 0.15, trunc: Double? = nil,
+                    segmentSeconds: Double = SegmentAlign.seconds, heldOut: [Bool]? = nil,
                     cancelled: () -> Bool = { false },
                     progress: (Int, Int) -> Void = { _, _ in }) throws -> (FusionEngine, Stats) {
         let t0 = Date()
@@ -133,6 +139,7 @@ enum DetailPass {
         var fit = 0.0
         var fusedFlags: [Bool] = [], lastRms: [Double] = []
         var gyroDropped = 0, lastGyroDropped = 0
+        var segments = SegmentAlign.Info()
         let total = passes * frames.count * 2
         var done = 0
         for pass in 0..<passes {
@@ -159,16 +166,23 @@ enum DetailPass {
             let finite = rms.filter(\.isFinite).sorted()
             guard !finite.isEmpty else { throw FusionError.message("The detail pass lost every frame.") }
             let thr = 2.5 * finite[finite.count / 2]
+            let use = rms.indices.map { rms[$0] <= thr && !(heldOut?[$0] ?? false) }
+            let times = frames.compactMap { s.frames[$0].t }
+            if pass == 0 && segmentSeconds > 0 && times.count == frames.count {
+                (aligned, segments) = try SegmentAlign.run(engine: coarse, intrinsics: s.intrinsics, remap: s.remap, times: times,
+                                                           poses: aligned, use: use, centre: centre, seconds: segmentSeconds,
+                                                           cancelled: cancelled) { try s.readDepth(frames[$0]) }
+            }
             fine.place(origin: box.origin, up: coarse.up)
             used = 0
             fusedFlags = []
-            for (f, (T, r)) in zip(frames, zip(aligned, rms)) {
+            for (k, (f, T)) in zip(frames, aligned).enumerated() {
                 if cancelled() { throw ModelCancelled() }
-                if r <= thr {
+                if use[k] {
                     fine.fuse(depth: try s.readDepth(f), pose: T)
                     used += 1
                 }
-                fusedFlags.append(r <= thr)
+                fusedFlags.append(use[k])
                 done += 1
                 if done % 5 == 0 { progress(done, total) }
             }
@@ -179,7 +193,7 @@ enum DetailPass {
             gyroDropped = 0
         }
         return (fine, Stats(frames: frames.count, used: used, medianFitMM: fit, seconds: Date().timeIntervalSince(t0), dims: fine.dims, voxel: voxel,
-                           poses: cur, rmsMM: lastRms.map { $0 * 1e3 }, fused: fusedFlags, gyroDropped: lastGyroDropped))
+                           poses: cur, rmsMM: lastRms.map { $0 * 1e3 }, fused: fusedFlags, segments: segments, gyroDropped: lastGyroDropped))
     }
 }
 

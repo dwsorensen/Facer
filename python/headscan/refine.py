@@ -7,6 +7,9 @@ the best rigid fit to "everything" is not the best fit to the head. Here each fr
 re-registered to the complete first-pass model using only points within `roi_radius` of the
 head centre, frames that still fit badly are left out, and the volume is fused again (at the
 same or a finer voxel size). Run it twice: the second round aligns to a sharper model.
+
+Before the first re-fusion, short segments of the scan are aligned to each other (segments.py):
+single frames follow whatever model they are aligned to, including its drift.
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ import numpy as np
 
 from .icp import track
 from .pipeline import GyroGate, Params, gyro_sample, model_pyramid, plausible, prepare_depth, pyramid
+from .segments import align_segments
 from .tsdf import TSDFVolume
 
 
@@ -54,11 +58,12 @@ def fine_box(vol: TSDFVolume, up, min_w=0.5, depth_below_crown=0.46, radius=0.30
 
 def refine(sess, frame_ids, poses, vol: TSDFVolume, up, p: Params, passes=2, voxel=None,
            roi_radius=0.15, max_rms=None, dist_thr=(0.02, 0.012, 0.008), verbose=True, fuse_opts=None,
-           ok=None, depth_below_crown=0.46):
+           ok=None, depth_below_crown=0.46, segment_seconds=3.0):
     """Returns (volume, poses, infos). poses: world<-camera per frame id, as from reconstruct();
     ok: per frame, whether the first pass tracked it (frames it lost have no usable pose and are
     left out). A re-alignment that moves a frame implausibly far (pipeline.plausible) or turns it
-    away from the gyro (pipeline.GyroGate) is dropped."""
+    away from the gyro (pipeline.GyroGate) is dropped. segment_seconds: length of the segments
+    aligned to each other in the first round (0: off)."""
     intr = sess.intrinsics
     fuse_opts = fuse_opts or dict(subpix=p.subpix, angle_weight=p.angle_weight)
     poses = [np.array(T) for T in poses]
@@ -93,6 +98,13 @@ def refine(sess, frame_ids, poses, vol: TSDFVolume, up, p: Params, passes=2, vox
                 infos[k] = dict(infos[k], ok=False, gyro_gated=True)
         thr = max_rms if max_rms is not None else 2.5 * np.median(rms[np.isfinite(rms)])
         use = rms <= thr
+        if it == 0 and segment_seconds > 0:
+            new, sinfo = align_segments([sess.frames[fi].t for fi in frame_ids], new, use, c,
+                                        lambda k: prepare_depth(sess.read_depth(frame_ids[k]), p)[1], intr,
+                                        p.z_min, p.z_max, segment_seconds, fuse_opts)
+            if verbose and sinfo["segments"]:
+                print(f"  {sinfo['segments']} segments aligned: " + ("no solution, left as tracked" if sinfo.get("failed")
+                      else f"moved up to {sinfo['max_mm']:.1f} mm, {sinfo['max_deg']:.1f} deg"))
         vs = voxel or vol.voxel
         if it == 0:
             box_o, box_s = fine_box(vol, up, depth_below_crown=depth_below_crown)
